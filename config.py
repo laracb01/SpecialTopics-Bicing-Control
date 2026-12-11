@@ -1,0 +1,48 @@
+"""All simulation parameters live here; edit this file to scale/change scenarios."""
+
+# Network
+N_STATIONS = 4
+UPHILL_STATIONS = [0, 1]
+DOWNHILL_STATIONS = [2, 3]
+HORIZON_HOURS = 24
+DT_HOURS = 1
+
+# Station physical parameters (bikes)
+STATION_CAPACITY = [30, 30, 30, 30]
+INITIAL_INVENTORY = [15, 15, 15, 15]
+COMFORT_MIN_FRACTION = 0.20
+COMFORT_MAX_FRACTION = 0.80
+REFERENCE_INVENTORY = [15, 15, 15, 15]
+
+# Truck parameters (bikes)
+TRUCK_CAPACITY = 20                 # M
+INITIAL_TRUCK_INVENTORY = 10        # b(0)
+HOURLY_HANDLING_CAPACITY = 12       # P
+PER_STATION_VISIT_LIMIT = [6, 6, 6, 6]  # q_i
+
+# Request / replicator parameters
+REQUEST_TIME_CONSTANT = 2.0         # tau in r_i = |e_i| / tau
+REPLICATOR_STEP_SIZE = 0.02          # h
+REPLICATOR_ROUNDS = 300              # L
+ALLOCATION_WEIGHT = [1.0, 1.0, 1.0, 1.0]  # w_i
+TRUCK_PENALTY_MU = 2.0               # mu_b
+TRUCK_PENALTY_EPSILON = 2.0          # epsilon_b
+TRUCK_WARNING_LOWER = 3.0            # b_L
+TRUCK_WARNING_UPPER = 17.0           # b_U
+
+# Integer physical quantities are rounded to nearest integer (half up).
+# Demand is deliberately balanced at every hour: sum_i D_i(k) = 0.
+# Positive demand = net customer departures; negative = net arrivals.
+# Values are indexed by hour 0..23. These profiles can be edited freely.
+UPHILL_DEMAND_PROFILE = {
+    7: 2, 8: 3, 9: 3, 10: 2,
+    17: -2, 18: -3, 19: -3, 20: -2,
+}
+DOWNHILL_DEMAND_PROFILE = {
+    7: -2, 8: -3, 9: -3, 10: -2,
+    17: 2, 18: 3, 19: 3, 20: 2,
+}
+
+OUTPUT_DIR = "results"
+CSV_FILENAME = "hourly_station_results.csv"
+PLOT_FILENAME = "inventory_by_station_group.png"
