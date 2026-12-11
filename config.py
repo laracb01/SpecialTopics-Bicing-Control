@@ -8,11 +8,38 @@ HORIZON_HOURS = 24
 DT_HOURS = 1
 
 # Station physical parameters (bikes)
-STATION_CAPACITY = [80, 80, 80, 80]
-INITIAL_INVENTORY = [44, 44, 16, 16]
+STATION_CAPACITY = [15, 30, 30, 15]
+INITIAL_INVENTORY = [8, 15, 15, 8]
 COMFORT_MIN_FRACTION = 0.20
 COMFORT_MAX_FRACTION = 0.80
-REFERENCE_INVENTORY = [44, 44, 16, 16]
+# Rows are hours 0..23; columns are stations 1..4.
+# Targets rise before expected departures and fall before expected arrivals.
+REFERENCE_INVENTORY_BY_HOUR = [
+    [8, 15, 15, 8],   # 00
+    [8, 15, 15, 8],   # 01
+    [8, 15, 15, 8],   # 02
+    [8, 15, 15, 8],   # 03
+    [8, 15, 15, 8],   # 04
+    [8, 15, 15, 8],   # 05
+    [12, 24, 6, 3],   # 06: prepare for morning uphill departures
+    [12, 24, 6, 3],   # 07
+    [12, 24, 6, 3],   # 08
+    [12, 24, 6, 3],   # 09
+    [12, 24, 6, 3],   # 10
+    [8, 15, 15, 8],   # 11
+    [8, 15, 15, 8],   # 12
+    [8, 15, 15, 8],   # 13
+    [8, 15, 15, 8],   # 14
+    [8, 15, 15, 8],   # 15
+    [3, 6, 24, 12],   # 16: prepare for evening downhill departures
+    [3, 6, 24, 12],   # 17
+    [3, 6, 24, 12],   # 18
+    [3, 6, 24, 12],   # 19
+    [3, 6, 24, 12],   # 20
+    [8, 15, 15, 8],   # 21
+    [8, 15, 15, 8],   # 22
+    [8, 15, 15, 8],   # 23
+]
 
 # Truck parameters (bikes)
 TRUCK_CAPACITY = 20                 # M

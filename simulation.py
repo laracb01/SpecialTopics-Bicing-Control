@@ -30,8 +30,32 @@ def demand_at_hour(hour: int) -> List[int]:
 
 
 def reference_at_hour(hour: int) -> List[int]:
-    """Return next-hour reference vector; constant by default, easily replaceable."""
-    return [int(v) for v in cfg.REFERENCE_INVENTORY]
+    """Return the configured desired inventory for each station at this hour."""
+    return [int(v) for v in cfg.REFERENCE_INVENTORY_BY_HOUR[hour]]
+
+
+def cap_demand_to_feasible_trips(
+    inventory: List[int], demand: List[int]
+) -> Tuple[List[int], List[int]]:
+    """Limit trips using hour-start stock/docks, preserving bike balance."""
+    served = [0] * cfg.N_STATIONS
+    for uphill, downhill in zip(cfg.UPHILL_STATIONS, cfg.DOWNHILL_STATIONS):
+        if demand[uphill] > 0 and demand[downhill] < 0:
+            origin, destination = uphill, downhill
+        elif demand[downhill] > 0 and demand[uphill] < 0:
+            origin, destination = downhill, uphill
+        else:
+            continue
+
+        requested = min(abs(demand[uphill]), abs(demand[downhill]))
+        available = max(0, inventory[origin])
+        free_docks = max(0, cfg.STATION_CAPACITY[destination] - inventory[destination])
+        trips = min(requested, available, free_docks)
+        served[origin] += trips
+        served[destination] -= trips
+
+    unmet = [abs(demand[i]) - abs(served[i]) for i in range(cfg.N_STATIONS)]
+    return served, unmet
 
 
 def clip(value: float, lower: float, upper: float) -> float:
@@ -208,8 +232,58 @@ def replicator_allocate(
     return p_int, sigma, requests, [float(v) for v in p]
 
 
+def hour_records(
+    rule: str,
+    hour: int,
+    inventory: List[int],
+    truck_inventory: int,
+    reference: List[int],
+    scheduled_demand: List[int],
+    served_demand: List[int],
+    unmet_demand: List[int],
+    p: List[int],
+    action: List[int],
+    requests: List[int],
+    next_inventory: List[int],
+    next_truck: int,
+    failure_inventory: List[int | None] | None = None,
+) -> List[dict]:
+    station_costs = [
+        cfg.ALLOCATION_WEIGHT[i] * (p[i] - requests[i]) ** 2
+        for i in range(cfg.N_STATIONS)
+    ]
+    total_cost = sum(station_costs)
+    return [
+        {
+            "rule": rule,
+            "hour": hour,
+            "station": f"Station_{i+1}",
+            "station_type": "uphill" if i in cfg.UPHILL_STATIONS else "downhill",
+            "reference": reference[i],
+            "scheduled_demand": scheduled_demand[i],
+            "demand": served_demand[i],
+            "unmet_demand": unmet_demand[i],
+            "inventory_start": inventory[i],
+            "inventory_end": next_inventory[i],
+            "failure_inventory": (
+                failure_inventory[i] if failure_inventory is not None else None
+            ),
+            "truck_action": action[i],
+            "truck_inventory_start": truck_inventory,
+            "truck_inventory_end": next_truck,
+            "request": requests[i],
+            "J_mismatch_station": station_costs[i],
+            "J_mismatch_total_hour": total_cost,
+        }
+        for i in range(cfg.N_STATIONS)
+    ]
+
+
 def simulate_rule(rule: str) -> List[dict]:
-    """Run one policy for 24 hours and return long-format station/hour records."""
+    """Run one policy; no-allocation ends at its first infeasible hour."""
+    if rule not in ("no_allocation", "replicator"):
+        raise ValueError(f"Unknown rule: {rule}")
+
     inventory = [int(v) for v in cfg.INITIAL_INVENTORY]
     truck_inventory = int(cfg.INITIAL_TRUCK_INVENTORY)
     total_fleet = sum(inventory) + truck_inventory
@@ -221,20 +295,71 @@ def simulate_rule(rule: str) -> List[dict]:
     rows = []
 
     for hour in range(cfg.HORIZON_HOURS):
-        demand = demand_at_hour(hour)
+        scheduled_demand = demand_at_hour(hour)
         reference = reference_at_hour(hour)
+        demand, unmet_demand = cap_demand_to_feasible_trips(
+            inventory, scheduled_demand
+        )
 
+        failure_inventory = None
         if rule == "no_allocation":
-            # Equation (31): disabled truck, p_i=u_i=0.
-            p = [0] * cfg.N_STATIONS
-            sigma = [0] * cfg.N_STATIONS
-            requests = [0] * cfg.N_STATIONS
-        elif rule == "replicator":
+            no_allocation_end = [
+                inventory[i] - scheduled_demand[i]
+                for i in range(cfg.N_STATIONS)
+            ]
+            if any(
+                not 0 <= no_allocation_end[i] <= cfg.STATION_CAPACITY[i]
+                for i in range(cfg.N_STATIONS)
+            ):
+                failure_inventory = [
+                    no_allocation_end[i]
+                    if not 0 <= no_allocation_end[i] <= cfg.STATION_CAPACITY[i]
+                    else None
+                    for i in range(cfg.N_STATIONS)
+                ]
+                no_allocation_actual_end = [
+                    inventory[i] - demand[i] for i in range(cfg.N_STATIONS)
+                ]
+                no_allocation_requests = [
+                    round_int(
+                        abs(reference[i] - (inventory[i] - scheduled_demand[i]))
+                        / cfg.REQUEST_TIME_CONSTANT
+                    )
+                    for i in range(cfg.N_STATIONS)
+                ]
+                rows.extend(hour_records(
+                    "no_allocation",
+                    hour,
+                    inventory,
+                    truck_inventory,
+                    reference,
+                    scheduled_demand,
+                    demand,
+                    unmet_demand,
+                    [0] * cfg.N_STATIONS,
+                    [0] * cfg.N_STATIONS,
+                    no_allocation_requests,
+                    no_allocation_actual_end,
+                    truck_inventory,
+                    failure_inventory,
+                ))
+                break
+
+        if rule == "replicator":
             p, sigma, requests, _ = replicator_allocate(
                 inventory, demand, reference, truck_inventory
             )
         else:
-            raise ValueError(f"Unknown rule: {rule}")
+            # Equation (31): disabled truck, p_i=u_i=0.
+            p = [0] * cfg.N_STATIONS
+            sigma = [0] * cfg.N_STATIONS
+            requests = [
+                round_int(
+                    abs(reference[i] - (inventory[i] - scheduled_demand[i]))
+                    / cfg.REQUEST_TIME_CONSTANT
+                )
+                for i in range(cfg.N_STATIONS)
+            ]
 
         # Equation (2): signed truck action u_i=sigma_i*p_i.
         action = [sigma[i] * p[i] for i in range(cfg.N_STATIONS)]
@@ -255,40 +380,29 @@ def simulate_rule(rule: str) -> List[dict]:
             )
         if not 0 <= next_truck <= cfg.TRUCK_CAPACITY:
             raise ValueError(
-                f"{rule} violates truck inventory bounds at hour {hour}: {next_truck}"
+                f"{rule} violates truck inventory bounds at hour {hour}: "
+                f"{next_truck}"
             )
         if sum(next_inventory) + next_truck != total_fleet:
-            raise AssertionError(f"Fleet conservation failed at hour {hour} for {rule}.")
+            raise AssertionError(
+                f"Fleet conservation failed at hour {hour} for {rule}."
+            )
 
-        # Equation (11): J=sum_i w_i(p_i-r_i)^2.
-        # For no-allocation, requests are still evaluated for meaningful mismatch.
-        if rule == "no_allocation":
-            predicted = [inventory[i] - demand[i] for i in range(cfg.N_STATIONS)]
-            error = [reference[i] - predicted[i] for i in range(cfg.N_STATIONS)]
-            requests = [round_int(abs(e) / cfg.REQUEST_TIME_CONSTANT) for e in error]
-        station_costs = [
-            cfg.ALLOCATION_WEIGHT[i] * (p[i] - requests[i]) ** 2
-            for i in range(cfg.N_STATIONS)
-        ]
-        total_cost = sum(station_costs)
-
-        for i in range(cfg.N_STATIONS):
-            rows.append({
-                "rule": rule,
-                "hour": hour,
-                "station": f"Station_{i+1}",
-                "station_type": "uphill" if i in cfg.UPHILL_STATIONS else "downhill",
-                "reference": reference[i],
-                "demand": demand[i],
-                "inventory_start": inventory[i],
-                "inventory_end": next_inventory[i],
-                "truck_action": action[i],
-                "truck_inventory_start": truck_inventory,
-                "truck_inventory_end": next_truck,
-                "request": requests[i],
-                "J_mismatch_station": station_costs[i],
-                "J_mismatch_total_hour": total_cost,
-            })
+        rows.extend(hour_records(
+            rule,
+            hour,
+            inventory,
+            truck_inventory,
+            reference,
+            scheduled_demand,
+            demand,
+            unmet_demand,
+            p,
+            action,
+            requests,
+            next_inventory,
+            next_truck,
+        ))
 
         inventory = next_inventory
         truck_inventory = next_truck
@@ -308,7 +422,7 @@ def write_csv(rows: List[dict], output_dir: Path) -> None:
 
 
 def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
-    """Plot uphill/downhill inventories, comparing the two requested policies."""
+    """Plot policy inventories, station reference targets, and failure point."""
     output_dir.mkdir(parents=True, exist_ok=True)
     fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True)
 
@@ -316,27 +430,73 @@ def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
         (axes[0], "uphill", "Uphill stations"),
         (axes[1], "downhill", "Downhill stations"),
     ]:
-        for rule in ("no_allocation", "replicator"):
-            for station in sorted({
-                r["station"] for r in all_rows
-                if r["station_type"] == group and r["rule"] == rule
-            }):
+        station_indexes = (
+            cfg.UPHILL_STATIONS if group == "uphill" else cfg.DOWNHILL_STATIONS
+        )
+        for station_index in station_indexes:
+            station = f"Station_{station_index + 1}"
+            color = f"C{station_index}"
+            for rule, label, linestyle, marker in (
+                ("no_allocation", "No allocation", "-", "o"),
+                ("replicator", "Replicator", "-.", None),
+            ):
                 selected = [
                     r for r in all_rows
                     if r["rule"] == rule and r["station"] == station
                 ]
                 hours = [r["hour"] for r in selected]
                 values = [r["inventory_end"] for r in selected]
-                ax.plot(hours, values, marker="o", markersize=2,
-                        label=f"{rule} - {station}")
-        ax.axhline(cfg.COMFORT_MIN_FRACTION * cfg.STATION_CAPACITY[0],
-                   linestyle="--", linewidth=1, label="comfort min")
-        ax.axhline(cfg.COMFORT_MAX_FRACTION * cfg.STATION_CAPACITY[0],
-                   linestyle="--", linewidth=1, label="comfort max")
+                ax.plot(
+                    hours,
+                    values,
+                    color=color,
+                    linestyle=linestyle,
+                    marker=marker,
+                    markersize=2,
+                    label=f"{label} - {station}",
+                )
+            references = [
+                reference_at_hour(hour)[station_index]
+                for hour in range(cfg.HORIZON_HOURS)
+            ]
+            ax.plot(
+                range(cfg.HORIZON_HOURS),
+                references,
+                color=color,
+                linestyle="--",
+                linewidth=1.5,
+                label=f"Reference - {station}",
+            )
+
+        for capacity in sorted({cfg.STATION_CAPACITY[i] for i in station_indexes}):
+            ax.axhline(
+                capacity,
+                linestyle=":",
+                linewidth=1,
+                color="gray",
+                alpha=0.6,
+                label=f"Capacity - {capacity}",
+            )
+        failure_points = [
+            row for row in all_rows
+            if row["rule"] == "no_allocation"
+            and row["station_type"] == group
+            and row["failure_inventory"] is not None
+        ]
+        if failure_points:
+            ax.scatter(
+                [row["hour"] for row in failure_points],
+                [row["failure_inventory"] for row in failure_points],
+                marker="x",
+                color="red",
+                s=70,
+                label="no-allocation infeasible",
+                zorder=5,
+            )
         ax.set_title(title)
         ax.set_ylabel("Bikes")
         ax.grid(True, alpha=0.3)
-        ax.legend(ncol=2, fontsize=8)
+        ax.legend(ncol=3, fontsize=8)
 
     axes[-1].set_xlabel("Hour")
     axes[-1].set_xticks(range(cfg.HORIZON_HOURS))
@@ -355,11 +515,22 @@ def main() -> None:
     # Concise run summary and checks.
     for rule in ("no_allocation", "replicator"):
         rows = [r for r in all_rows if r["rule"] == rule]
-        daily_j = sum(
-            next(r["J_mismatch_total_hour"] for r in rows if r["hour"] == h)
-            for h in range(cfg.HORIZON_HOURS)
-        )
-        print(f"{rule}: daily J mismatch = {daily_j}")
+        if rows:
+            hourly_costs = {
+                row["hour"]: row["J_mismatch_total_hour"] for row in rows
+            }
+            total_cost = sum(hourly_costs.values())
+            print(
+                f"{rule}: J mismatch over {len(hourly_costs)} hours = "
+                f"{total_cost}"
+            )
+    failure_rows = [
+        row for row in all_rows
+        if row["rule"] == "no_allocation" and row["failure_inventory"] is not None
+    ]
+    if failure_rows:
+        failure_hour = min(row["hour"] for row in failure_rows)
+        print(f"No-allocation stopped at its first infeasible hour: {failure_hour}.")
     print(f"Saved: {output_dir / cfg.CSV_FILENAME}")
     print(f"Saved: {output_dir / cfg.PLOT_FILENAME}")
 

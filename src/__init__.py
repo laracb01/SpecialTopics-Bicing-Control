@@ -1,1 +1,0 @@
-"""Simulation package for the Barcelona Bicing rebalancing study."""

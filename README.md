@@ -30,18 +30,29 @@ The default demand profile is balanced hour by hour. Positive demand means
 customer departures; negative demand means arrivals, following the PDF. The
 explicit profile sends uphill demand out in the morning and downhill demand out
 in the evening, with equal-and-opposite arrivals at the other two stations.
-Each station has 80 docks. Initial inventories and references are
-`[44, 44, 16, 16]`, so the high 8–15-bike commute demand stays physically
-feasible in the no-allocation baseline as well. The simulation checks
-station/truck bounds and fleet conservation after every hourly update.
+Station capacities are `[15, 30, 30, 15]` bikes. The numeric
+`REFERENCE_INVENTORY_BY_HOUR` table in `config.py` gives each station's target
+inventory for each hour: targets rise before expected departures and fall
+before expected arrivals to leave capacity. Uphill/downhill stations are paired
+by their order in the corresponding station lists. A requested trip is served
+only when its origin has a bike and its destination has a free dock at the start
+of the hour, before truck movement; refused trips are recorded as unmet demand.
+If the no-allocation policy would violate a station's physical bounds under the
+full scheduled demand, the no-allocation trajectory stops and the plot marks
+that counterfactual point with an X. The replicator remains a separate full-day
+trajectory.
 
 ## CSV layout
 
 There is one row per `(policy, hour, station)`. Columns include reference,
-demand, start/end inventory, signed truck action (positive = delivery,
-negative = pickup), truck inventory before/after, request, station mismatch
-cost, and total hourly mismatch cost. The hourly total is repeated on each of
-the four station rows for convenient filtering.
+scheduled, served, and unmet demand, start/end inventory, signed truck action
+(positive = delivery, negative = pickup), truck inventory before/after,
+request, station mismatch cost, and total hourly mismatch cost. The
+`failure_inventory` column contains the infeasible no-allocation counterfactual
+at the marked hour; the plot shows it with an X. Dashed station-colored lines
+show each station's time-varying reference and are labeled by station in the
+legend. The hourly total is repeated on each of the four station rows for
+convenient filtering.
 
 ## Formula map
 

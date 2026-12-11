@@ -1,9 +1,0 @@
-scenario,method,rounds,J_daily,optimality_gap_percent,H_empty,H_full,H_comfort,average_nash_gap,mean_iterations,negotiation_seconds,scalars_exchanged_per_hour,admissibility_pass_rate,fallback_count,truck_utilization,central_solver_failures
-Nominal,No Rebalancing,-,2438.861805,27656.888457,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.0,0
-Nominal,Proportional Allocation,-,1395.671589,15784.254101,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.085242,0
-Nominal,Distributed Replicator,100,1815.926333,20567.208189,0,0,0,0.717856,100.0,0.025056,4100.0,0.625,9,0.355299,0
-Nominal,Centralized Optimum,-,8.78651,0.0,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.211079,0
-Blackout,No Rebalancing,-,1282.886324,9573.225965,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.0,0
-Blackout,Proportional Allocation,-,1471.464807,10995.146399,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.071452,0
-Blackout,Distributed Replicator,100,1611.913542,12054.158664,0,0,1,0.529538,100.0,0.025438,3250.0,0.416667,14,0.221511,0
-Blackout,Centralized Optimum,-,13.262239,0.0,0,0,0,0.0,0.0,0.0,0.0,1.0,0,0.179834,0
