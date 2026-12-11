@@ -8,11 +8,11 @@ HORIZON_HOURS = 24
 DT_HOURS = 1
 
 # Station physical parameters (bikes)
-STATION_CAPACITY = [30, 30, 30, 30]
-INITIAL_INVENTORY = [15, 15, 15, 15]
+STATION_CAPACITY = [80, 80, 80, 80]
+INITIAL_INVENTORY = [44, 44, 16, 16]
 COMFORT_MIN_FRACTION = 0.20
 COMFORT_MAX_FRACTION = 0.80
-REFERENCE_INVENTORY = [15, 15, 15, 15]
+REFERENCE_INVENTORY = [44, 44, 16, 16]
 
 # Truck parameters (bikes)
 TRUCK_CAPACITY = 20                 # M
@@ -33,14 +33,14 @@ TRUCK_WARNING_UPPER = 17.0           # b_U
 # Integer physical quantities are rounded to nearest integer (half up).
 # Demand is deliberately balanced at every hour: sum_i D_i(k) = 0.
 # Positive demand = net customer departures; negative = net arrivals.
-# Values are indexed by hour 0..23. These profiles can be edited freely.
+# Values are per station and indexed by hour 0..23. These profiles can be edited freely.
 UPHILL_DEMAND_PROFILE = {
-    7: 2, 8: 3, 9: 3, 10: 2,
-    17: -2, 18: -3, 19: -3, 20: -2,
+    7: 8, 8: 12, 9: 15, 10: 8,
+    17: -8, 18: -12, 19: -15, 20: -8,
 }
 DOWNHILL_DEMAND_PROFILE = {
-    7: -2, 8: -3, 9: -3, 10: -2,
-    17: 2, 18: 3, 19: 3, 20: 2,
+    7: -8, 8: -12, 9: -15, 10: -8,
+    17: 8, 18: 12, 19: 15, 20: 8,
 }
 
 OUTPUT_DIR = "results"

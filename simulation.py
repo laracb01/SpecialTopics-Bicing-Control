@@ -212,6 +212,12 @@ def simulate_rule(rule: str) -> List[dict]:
     """Run one policy for 24 hours and return long-format station/hour records."""
     inventory = [int(v) for v in cfg.INITIAL_INVENTORY]
     truck_inventory = int(cfg.INITIAL_TRUCK_INVENTORY)
+    total_fleet = sum(inventory) + truck_inventory
+    if any(not 0 <= inventory[i] <= cfg.STATION_CAPACITY[i]
+           for i in range(cfg.N_STATIONS)):
+        raise ValueError("Initial station inventory must be within station capacity.")
+    if not 0 <= truck_inventory <= cfg.TRUCK_CAPACITY:
+        raise ValueError("Initial truck inventory must be within truck capacity.")
     rows = []
 
     for hour in range(cfg.HORIZON_HOURS):
@@ -241,6 +247,18 @@ def simulate_rule(rule: str) -> List[dict]:
 
         # Equation (6): b(k+1)=b(k)-sum_i u_i(k).
         next_truck = truck_inventory - sum(action)
+        if any(not 0 <= next_inventory[i] <= cfg.STATION_CAPACITY[i]
+               for i in range(cfg.N_STATIONS)):
+            raise ValueError(
+                f"{rule} violates station inventory bounds at hour {hour}: "
+                f"{next_inventory}"
+            )
+        if not 0 <= next_truck <= cfg.TRUCK_CAPACITY:
+            raise ValueError(
+                f"{rule} violates truck inventory bounds at hour {hour}: {next_truck}"
+            )
+        if sum(next_inventory) + next_truck != total_fleet:
+            raise AssertionError(f"Fleet conservation failed at hour {hour} for {rule}.")
 
         # Equation (11): J=sum_i w_i(p_i-r_i)^2.
         # For no-allocation, requests are still evaluated for meaningful mismatch.
