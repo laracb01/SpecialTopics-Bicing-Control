@@ -82,8 +82,12 @@ REQUEST_TIME_CONSTANT = 1.5         # tau in r_i = |e_i| / tau
 # tau is the correction horizon where a smaller tau means faster correction and more aggressive truck dispatching per station.
 # tau =1 means the station asks to fix 100% its gap in one hour
 #tau = 2 means the station asks to fix 50% its gap in one hour
-REPLICATOR_STEP_SIZE = 0.02          # h
-REPLICATOR_ROUNDS = 300              # L
+
+# both replicator values are defined through the sweep tests scripts
+REPLICATOR_STEP_SIZE = 0.02          # h.. step size and learning rate in replicator dynamics
+REPLICATOR_ROUNDS = 70          # L
+REPLICATOR_TOLERANCE = 1e-4          # Nash gap stopping tolerance
+
 ALLOCATION_WEIGHT = [1.0, 1.0, 1.0, 1.0]  # w_i
 TRUCK_PENALTY_MU = 2.0               # mu_b
 TRUCK_PENALTY_EPSILON = 2.0          # epsilon_b
@@ -119,4 +123,6 @@ DOWNHILL_DEMAND_PROFILE = {
 
 OUTPUT_DIR = "results"
 CSV_FILENAME = "hourly_station_results.csv"
-PLOT_FILENAME = "inventory_by_station_group.png"
+PLOT_FILENAME = "fixed_station_inventory.png"  
+COST_PLOT_FILENAME = "fixed_cost_comparison.png"
+CONTROLLER_COST_PLOT_FILENAME = "fixed_cost_replicator_vs_centralized.png"

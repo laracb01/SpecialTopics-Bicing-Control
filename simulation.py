@@ -6,17 +6,19 @@ Replicator payoffs and intermediate iterates are numerical optimization variable
 """
 from __future__ import annotations
 
+import colorsys
 import csv
 import itertools
 import math
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
+
 import config as cfg
-import colorsys
-import matplotlib.colors as mcolors
+
 
 def round_int(value: float) -> int:
     """Round nonnegative/positive physical quantities to nearest integer, half up."""
@@ -77,7 +79,7 @@ def local_allocation_bounds(
         q = int(cfg.PER_STATION_VISIT_LIMIT[i])
 
         # Signed-control interval from comfort band and per-stop handling:
-        # l_u=max(-q, xmin-x+D), h_u=min(q, xmax-x+D).
+        # l_u = max(-q, xmin - x + D), h_u = min(q, xmax - x + D).
         l_u = max(-q, xmin - inventory[i] + demand[i])
         h_u = min(q, xmax - inventory[i] + demand[i])
 
@@ -99,16 +101,21 @@ def truck_feasible(
     """Check equations (9), (10), and (18) for integer allocations."""
     if sum(p) > cfg.HOURLY_HANDLING_CAPACITY:
         return False
-    if any(p[i] < 0 or p[i] > cfg.PER_STATION_VISIT_LIMIT[i]
-           for i in range(cfg.N_STATIONS)):
+    if any(
+        p[i] < 0 or p[i] > cfg.PER_STATION_VISIT_LIMIT[i]
+        for i in range(cfg.N_STATIONS)
+    ):
         return False
     next_b = truck_inventory - sum(sigma[i] * p[i] for i in range(cfg.N_STATIONS))
     return 0 <= next_b <= cfg.TRUCK_CAPACITY
 
 
 def integerize_allocation(
-    p_float: List[float], lows: List[int], highs: List[int],
-    sigma: List[int], truck_inventory: int
+    p_float: List[float],
+    lows: List[int],
+    highs: List[int],
+    sigma: List[int],
+    truck_inventory: int,
 ) -> List[int] | None:
     """Round projected continuous p to integers without breaking hard constraints.
 
@@ -150,7 +157,6 @@ def truck_penalty(b_pred: float) -> float:
     eps = cfg.TRUCK_PENALTY_EPSILON
     b_l = cfg.TRUCK_WARNING_LOWER
     b_u = cfg.TRUCK_WARNING_UPPER
-    # Stable enough for the small configured inventory range.
     return mu * (
         1.0 / (1.0 + math.exp((b_pred - b_l) / eps))
         - 1.0 / (1.0 + math.exp((b_u - b_pred) / eps))
@@ -172,23 +178,22 @@ def compute_requests_and_bounds(
 
 
 def replicator_allocate(
-    inventory: List[int], demand: List[int], reference: List[int],
-    truck_inventory: int
-) -> Tuple[List[int], List[int], List[int], List[float]]:
+    inventory: List[int],
+    demand: List[int],
+    reference: List[int],
+    truck_inventory: int,
+) -> Tuple[List[int], List[int], List[int], List[float], float, List[float]]:
     """Compute one-hour allocation using equations (19)-(29), then verify feasibility."""
     n = cfg.N_STATIONS
     sigma, requests, lows, highs = compute_requests_and_bounds(
         inventory, demand, reference
     )
 
-    # Joint local lower bounds must fit the shared hourly capacity.
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
         lows[i] > highs[i] for i in range(n)
     ):
-        return [0] * n, sigma, requests, [0.0] * n
+        return [0] * n, sigma, requests, [0.0] * n, 0.0, []
 
-    # Initialize positive strategy mass for eligible stations and virtual slack.
-    # Slack s=P-sum(p), with f_s=0, as in equations (24)-(25).
     P = cfg.HOURLY_HANDLING_CAPACITY
     p = [0.0] * n
     for i in range(n):
@@ -201,8 +206,25 @@ def replicator_allocate(
     p = [v * P / total for v in p]
     slack = P - sum(p)
 
-    # Equations (23), (26)-(29): global replicator iterations.
+    def _compute_nash_gap(p_vec: List[float], s_val: float, benefits: List[float], f_bar: float) -> float:
+        gap = 0.0
+        for i in range(n):
+            if highs[i] <= 0:
+                continue
+            if p_vec[i] < highs[i] - 1e-7:
+                gap = max(gap, benefits[i] - f_bar)
+            if p_vec[i] > lows[i] + 1e-7:
+                gap = max(gap, f_bar - benefits[i])
+        if s_val < P - 1e-7:
+            gap = max(gap, -f_bar)
+        if s_val > 1e-7:
+            gap = max(gap, f_bar)
+        return float(gap)
+
     weights = cfg.ALLOCATION_WEIGHT
+    gap_history: List[float] = []
+    final_gap = 0.0
+
     for _ in range(cfg.REPLICATOR_ROUNDS):
         b_pred = truck_inventory - sum(sigma[i] * p[i] for i in range(n))
         penalty = truck_penalty(b_pred)
@@ -210,48 +232,53 @@ def replicator_allocate(
             2.0 * weights[i] * (requests[i] - p[i]) - sigma[i] * penalty
             for i in range(n)
         ]
-        # f_bar=(sum_i p_i f_i + p_s f_s)/P; f_s=0.
         f_bar = sum(p[i] * benefits[i] for i in range(n)) / P
+        final_gap = _compute_nash_gap(p, slack, benefits, f_bar)
+        gap_history.append(final_gap)
+
         p_tilde = [
             p[i] + cfg.REPLICATOR_STEP_SIZE * p[i] * (benefits[i] - f_bar)
             for i in range(n)
         ]
-        # Equation (29): componentwise box projection.
         p_box = [clip(p_tilde[i], lows[i], highs[i]) for i in range(n)]
         s_box = sum(p_box)
 
-        # Common capacity factor alpha preserves all lower bounds and sum(p)<=P.
         if s_box <= P:
             alpha = 1.0
         else:
             denominator = s_box - sum(lows)
             alpha = (P - sum(lows)) / denominator if denominator > 0 else 0.0
-        p = [
-            lows[i] + alpha * (p_box[i] - lows[i])
-            for i in range(n)
-        ]
-        slack = P - sum(p)
+        p = [lows[i] + alpha * (p_box[i] - lows[i]) for i in range(n)]
+        slack = max(0.0, P - sum(p))
 
-    # Final integer conversion and hard truck-inventory feasibility check.
+    # Final post-update Nash gap
+    b_pred = truck_inventory - sum(sigma[i] * p[i] for i in range(n))
+    penalty = truck_penalty(b_pred)
+    benefits = [
+        2.0 * weights[i] * (requests[i] - p[i]) - sigma[i] * penalty
+        for i in range(n)
+    ]
+    f_bar = sum(p[i] * benefits[i] for i in range(n)) / P
+    final_gap = _compute_nash_gap(p, slack, benefits, f_bar)
+
     p_int = integerize_allocation(p, lows, highs, sigma, truck_inventory)
     if p_int is None:
-        # No feasible manifest: issue no truck movement. This is a safety outcome,
-        # not a third allocation policy. The physical state equation still applies.
         p_int = [0] * n
 
-    return p_int, sigma, requests, [float(v) for v in p]
-
+    return p_int, sigma, requests, [float(v) for v in p], final_gap, gap_history
 
 def centralized_allocate(
-    inventory: List[int], demand: List[int], reference: List[int],
-    truck_inventory: int
+    inventory: List[int],
+    demand: List[int],
+    reference: List[int],
+    truck_inventory: int,
 ) -> Tuple[List[int], List[int], List[int], List[float]]:
     """Baseline 3 (Equations 32-35): global optimal allocation with full info.
 
     Minimizes sum_i w_i (p_i - r_i)^2 subject to:
-      - l_i <= p_i <= h_i
-      - sum_i p_i <= P
-      - 0 <= b(k) - sum_i sigma_i p_i <= M
+    - l_i <= p_i <= h_i
+    - sum_i p_i <= P
+    - 0 <= b(k) - sum_i sigma_i p_i <= M
     """
     n = cfg.N_STATIONS
     sigma, requests, lows, highs = compute_requests_and_bounds(
@@ -320,7 +347,6 @@ def centralized_allocate(
         p_int = [0] * n
     return p_int, sigma, requests, p_cont
 
-
 def hour_records(
     rule: str,
     hour: int,
@@ -336,6 +362,8 @@ def hour_records(
     next_inventory: List[int],
     next_truck: int,
     failure_inventory: List[int | None] | None = None,
+    nash_gap: float = 0.0,
+    nash_gap_history: List[float] | None = None,
 ) -> List[dict]:
     station_costs = [
         cfg.ALLOCATION_WEIGHT[i] * (p[i] - requests[i]) ** 2
@@ -363,11 +391,11 @@ def hour_records(
             "request": requests[i],
             "J_mismatch_station": station_costs[i],
             "J_mismatch_total_hour": total_cost,
+            "nash_gap": nash_gap,
+            "nash_gap_history": nash_gap_history if nash_gap_history is not None else [],
         }
         for i in range(cfg.N_STATIONS)
     ]
-
-
 def simulate_rule(rule: str) -> List[dict]:
     """Run one policy; no-allocation ends at its first infeasible hour."""
     if rule not in ("no_allocation", "replicator", "centralized"):
@@ -376,8 +404,10 @@ def simulate_rule(rule: str) -> List[dict]:
     inventory = [int(v) for v in cfg.INITIAL_INVENTORY]
     truck_inventory = int(cfg.INITIAL_TRUCK_INVENTORY)
     total_fleet = sum(inventory) + truck_inventory
-    if any(not 0 <= inventory[i] <= cfg.STATION_CAPACITY[i]
-           for i in range(cfg.N_STATIONS)):
+    if any(
+        not 0 <= inventory[i] <= cfg.STATION_CAPACITY[i]
+        for i in range(cfg.N_STATIONS)
+    ):
         raise ValueError("Initial station inventory must be within station capacity.")
     if not 0 <= truck_inventory <= cfg.TRUCK_CAPACITY:
         raise ValueError("Initial truck inventory must be within truck capacity.")
@@ -416,26 +446,30 @@ def simulate_rule(rule: str) -> List[dict]:
                     )
                     for i in range(cfg.N_STATIONS)
                 ]
-                rows.extend(hour_records(
-                    "no_allocation",
-                    hour,
-                    inventory,
-                    truck_inventory,
-                    reference,
-                    scheduled_demand,
-                    demand,
-                    unmet_demand,
-                    [0] * cfg.N_STATIONS,
-                    [0] * cfg.N_STATIONS,
-                    no_allocation_requests,
-                    no_allocation_actual_end,
-                    truck_inventory,
-                    failure_inventory,
-                ))
+                rows.extend(
+                    hour_records(
+                        "no_allocation",
+                        hour,
+                        inventory,
+                        truck_inventory,
+                        reference,
+                        scheduled_demand,
+                        demand,
+                        unmet_demand,
+                        [0] * cfg.N_STATIONS,
+                        [0] * cfg.N_STATIONS,
+                        no_allocation_requests,
+                        no_allocation_actual_end,
+                        truck_inventory,
+                        failure_inventory,
+                    )
+                )
                 break
 
+        nash_gap = 0.0
+        nash_gap_history: List[float] = []
         if rule == "replicator":
-            p, sigma, requests, _ = replicator_allocate(
+            p, sigma, requests, _, nash_gap, nash_gap_history = replicator_allocate(
                 inventory, demand, reference, truck_inventory
             )
         elif rule == "centralized":
@@ -443,7 +477,7 @@ def simulate_rule(rule: str) -> List[dict]:
                 inventory, demand, reference, truck_inventory
             )
         else:
-            # Equation (31): disabled truck, p_i=u_i=0.
+            # Equation (31): disabled truck, p_i = u_i = 0.
             p = [0] * cfg.N_STATIONS
             sigma = [0] * cfg.N_STATIONS
             requests = [
@@ -454,19 +488,21 @@ def simulate_rule(rule: str) -> List[dict]:
                 for i in range(cfg.N_STATIONS)
             ]
 
-        # Equation (2): signed truck action u_i=sigma_i*p_i.
+        # Equation (2): signed truck action u_i = sigma_i * p_i.
         action = [sigma[i] * p[i] for i in range(cfg.N_STATIONS)]
 
-        # Equation (4): x_i(k+1)=x_i(k)+u_i(k)-D_i(k).
+        # Equation (4): x_i(k+1) = x_i(k) + u_i(k) - D_i(k).
         next_inventory = [
             inventory[i] + action[i] - demand[i]
             for i in range(cfg.N_STATIONS)
         ]
 
-        # Equation (6): b(k+1)=b(k)-sum_i u_i(k).
+        # Equation (6): b(k+1) = b(k) - sum_i u_i(k).
         next_truck = truck_inventory - sum(action)
-        if any(not 0 <= next_inventory[i] <= cfg.STATION_CAPACITY[i]
-               for i in range(cfg.N_STATIONS)):
+        if any(
+            not 0 <= next_inventory[i] <= cfg.STATION_CAPACITY[i]
+            for i in range(cfg.N_STATIONS)
+        ):
             raise ValueError(
                 f"{rule} violates station inventory bounds at hour {hour}: "
                 f"{next_inventory}"
@@ -481,21 +517,25 @@ def simulate_rule(rule: str) -> List[dict]:
                 f"Fleet conservation failed at hour {hour} for {rule}."
             )
 
-        rows.extend(hour_records(
-            rule,
-            hour,
-            inventory,
-            truck_inventory,
-            reference,
-            scheduled_demand,
-            demand,
-            unmet_demand,
-            p,
-            action,
-            requests,
-            next_inventory,
-            next_truck,
-        ))
+        rows.extend(
+            hour_records(
+                rule,
+                hour,
+                inventory,
+                truck_inventory,
+                reference,
+                scheduled_demand,
+                demand,
+                unmet_demand,
+                p,
+                action,
+                requests,
+                next_inventory,
+                next_truck,
+                nash_gap=nash_gap,
+                nash_gap_history=nash_gap_history,
+            )
+        )
 
         inventory = next_inventory
         truck_inventory = next_truck
@@ -508,10 +548,12 @@ def write_csv(rows: List[dict], output_dir: Path) -> None:
     path = output_dir / cfg.CSV_FILENAME
     if not rows:
         return
+    fieldnames = [k for k in rows[0].keys() if k != "nash_gap_history"]
     with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
 
 def adjust_color_intensity(
     color: str, intensity: float
@@ -525,6 +567,10 @@ def adjust_color_intensity(
         l = l * max(0.0, 2.0 - intensity)
     return colorsys.hls_to_rgb(h, l, s)
 
+
+# ---------------------------------------------------------------------------
+# Standard nominal plots (used when running simulation.py directly)
+# ---------------------------------------------------------------------------
 
 def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
     """Plot policy inventories (No allocation, Replicator, Centralized) vs reference."""
@@ -768,6 +814,303 @@ def plot_controller_costs(all_rows: List[dict], output_dir: Path) -> None:
     plt.close(fig)
 
 
+# ---------------------------------------------------------------------------
+# Parameter-sweep plots (triggered by sweep_h.py / sweep_L.py)
+# ---------------------------------------------------------------------------
+
+def plot_hourly_nash_gap(
+    rows: List[dict],
+    output_dir: Path,
+    filename: str = "hourly_nash_gap.png",
+    title_suffix: str = "",
+) -> Path:
+    """Plot final end-of-hour Nash gap across the 24-hour horizon."""
+    by_hour = {}
+    for r in rows:
+        h_idx = int(r["hour"])
+        if h_idx not in by_hour:
+            by_hour[h_idx] = float(r["nash_gap"])
+
+    hours = sorted(by_hour.keys())
+    gaps = [by_hour[h] for h in hours]
+
+    fig, ax = plt.subplots(figsize=(8, 3.6), constrained_layout=True)
+    ax.plot(hours, gaps, marker="o", linewidth=1.8, color="#168a83", label="Final Nash gap")
+    ax.axhline(cfg.REPLICATOR_TOLERANCE, color="#d97732", linestyle="--", linewidth=1.2, label="Stopping tolerance")
+    ax.set_xlabel("Hour of day [h]")
+    ax.set_ylabel("Final Nash gap [bikes]")
+    ax.set_title(f"Hourly convergence residual (Nash gap){title_suffix}")
+    ax.set_xticks(hours)
+    ax.grid(alpha=0.25)
+    ax.legend()
+
+    out_path = Path(output_dir) / filename
+    fig.savefig(out_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_sweep_nash_gap(
+    sweep_rows: Dict[float | int, List[dict]],
+    param_label: str,
+    fixed_context: str,
+    output_dir: Path,
+    filename: str,
+    target_hour: int = 8,
+) -> Path:
+    """Plot (top) inner-round Nash gap decay at peak hour and (bottom) 24h mean/max gap across sweep values."""
+    import numpy as np
+
+    keys = sorted(sweep_rows.keys())
+    fig, axes = plt.subplots(2, 1, figsize=(8.5, 6.8), constrained_layout=True)
+
+    mean_gaps: List[float] = []
+    max_gaps: List[float] = []
+
+    for val in keys:
+        rows = sweep_rows[val]
+        by_hour = {}
+        for r in rows:
+            h_idx = int(r["hour"])
+            if h_idx not in by_hour:
+                by_hour[h_idx] = r
+
+        final_gaps = [float(by_hour[h]["nash_gap"]) for h in sorted(by_hour)]
+        mean_gaps.append(float(np.mean(final_gaps)))
+        max_gaps.append(float(np.max(final_gaps)))
+
+        # Inner-loop trace for the selected peak hour
+        if target_hour in by_hour and "nash_gap_history" in by_hour[target_hour]:
+            hist = np.maximum(np.asarray(by_hour[target_hour]["nash_gap_history"], dtype=float), 1e-12)
+            rounds = np.arange(1, len(hist) + 1)
+            axes[0].plot(rounds, hist, linewidth=1.7, label=f"{param_label} = {val:g}")
+
+    axes[0].set_yscale("log")
+    axes[0].set_xlabel("Inner negotiation round t")
+    axes[0].set_ylabel("Nash gap (log scale)")
+    axes[0].set_title(f"Inner-loop convergence at rush hour k = {target_hour} ({fixed_context})")
+    axes[0].grid(True, which="both", alpha=0.25)
+    axes[0].legend(ncol=2, fontsize=8.5)
+
+    x_pos = np.arange(len(keys))
+    axes[1].plot(x_pos, mean_gaps, marker="o", linewidth=1.8, color="#168a83", label="24h mean Nash gap")
+    axes[1].plot(x_pos, max_gaps, marker="s", linewidth=1.8, color="#d97732", label="24h peak Nash gap")
+    axes[1].set_xticks(x_pos, [f"{v:g}" for v in keys])
+    axes[1].set_xlabel(f"Swept parameter ({param_label})")
+    axes[1].set_ylabel("End-of-hour Nash gap")
+    axes[1].set_title(f"24-hour residual summary across {param_label} ({fixed_context})")
+    axes[1].grid(alpha=0.25)
+    axes[1].legend()
+
+    out_path = Path(output_dir) / filename
+    fig.savefig(out_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_sweep_inventories(
+    sweep_rows: Dict[float | int, List[dict]],
+    central_rows: List[dict],
+    param_label: str,
+    fixed_context: str,
+    output_dir: Path,
+    filename: str,
+) -> Path:
+    """Compare station inventories vs. reference and Centralized across swept values."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    n_stations = cfg.N_STATIONS
+    n_cols = 2
+    n_rows = math.ceil(n_stations / n_cols)
+    fig, axes = plt.subplots(
+        n_rows, n_cols, figsize=(13.5, 4.4 * n_rows), sharex=True, sharey=True
+    )
+    axes_flat = list(axes.flat) if hasattr(axes, "flat") else [axes]
+
+    param_sorted = sorted(sweep_rows.keys())
+    blues = plt.cm.Blues(
+        [0.4 + 0.55 * (k / max(1, len(param_sorted) - 1)) for k in range(len(param_sorted))]
+    )
+
+    for station_index in range(n_stations):
+        ax = axes_flat[station_index]
+        station = f"Station_{station_index + 1}"
+        capacity = cfg.STATION_CAPACITY[station_index]
+        st_type = "Uphill" if station_index in cfg.UPHILL_STATIONS else "Downhill"
+
+        # Capacity band
+        ax.axhline(
+            capacity,
+            color="gray",
+            linestyle="-",
+            linewidth=4.0,
+            alpha=0.25,
+            label=f"Capacity ({capacity})",
+        )
+
+        # Target reference
+        references = [
+            reference_at_hour((hour + 1) % cfg.HORIZON_HOURS)[station_index]
+            for hour in range(cfg.HORIZON_HOURS)
+        ]
+        ax.plot(
+            range(cfg.HORIZON_HOURS),
+            references,
+            color="black",
+            linestyle="--",
+            linewidth=1.4,
+            label="Target reference",
+        )
+
+        # Centralized benchmark
+        c_selected = sorted(
+            (r for r in central_rows if r["station"] == station),
+            key=lambda r: r["hour"],
+        )
+        ax.plot(
+            [r["hour"] for r in c_selected],
+            [r["inventory_end"] for r in c_selected],
+            color="C2",
+            linestyle=":",
+            marker="s",
+            markersize=3,
+            linewidth=1.9,
+            label="Centralized",
+        )
+
+        # Replicator across swept parameter values (shades of blue)
+        for val, color in zip(param_sorted, blues):
+            r_selected = sorted(
+                (r for r in sweep_rows[val] if r["station"] == station),
+                key=lambda r: r["hour"],
+            )
+            ax.plot(
+                [r["hour"] for r in r_selected],
+                [r["inventory_end"] for r in r_selected],
+                color=color,
+                linestyle="-.",
+                linewidth=1.7,
+                label=f"Replicator ({param_label}={val:g})",
+            )
+
+        ax.set_title(f"{station} ({st_type})")
+        ax.set_ylabel("Bikes")
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.grid(True, alpha=0.3)
+
+    for idx in range(n_stations, len(axes_flat)):
+        axes_flat[idx].axis("off")
+
+    for ax in axes_flat[-n_cols:]:
+        ax.set_xlabel("Hour")
+        ax.set_xticks(range(cfg.HORIZON_HOURS))
+
+    axes_flat[0].legend(fontsize=8, loc="best", ncol=2)
+    fig.suptitle(
+        f"Station inventory tracking across {param_label} ({fixed_context}) vs Centralized"
+    )
+    fig.tight_layout()
+    out_path = output_dir / filename
+    fig.savefig(out_path, dpi=160)
+    plt.close(fig)
+    return out_path
+
+
+def plot_sweep_costs(
+    sweep_rows: Dict[float | int, List[dict]],
+    central_rows: List[dict],
+    param_label: str,
+    fixed_context: str,
+    output_dir: Path,
+    filename: str,
+) -> Path:
+    """Plot hourly and cumulative mismatch cost for Centralized vs. Replicator sweep."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(2, 1, figsize=(11, 7.5), sharex=True)
+
+    param_sorted = sorted(sweep_rows.keys())
+    blues = plt.cm.Blues(
+        [0.4 + 0.55 * (k / max(1, len(param_sorted) - 1)) for k in range(len(param_sorted))]
+    )
+
+    c_by_hour = {r["hour"]: float(r["J_mismatch_total_hour"]) for r in central_rows}
+    c_hours = sorted(c_by_hour.keys())
+    c_hourly = [c_by_hour[h] for h in c_hours]
+    c_cum = list(itertools.accumulate(c_hourly))
+
+    for val, color in zip(param_sorted, blues):
+        by_hour = {r["hour"]: float(r["J_mismatch_total_hour"]) for r in sweep_rows[val]}
+        hours = sorted(by_hour.keys())
+        hourly = [by_hour[h] for h in hours]
+        cum = list(itertools.accumulate(hourly))
+
+        axes[0].plot(
+            hours,
+            hourly,
+            color=color,
+            linestyle="-.",
+            marker="d",
+            markersize=4,
+            linewidth=1.8,
+            label=f"Replicator ({param_label}={val:g})",
+        )
+        axes[1].plot(
+            hours,
+            cum,
+            color=color,
+            linestyle="-.",
+            marker="d",
+            markersize=4,
+            linewidth=1.8,
+            label=f"Replicator {param_label}={val:g} (Total = {cum[-1]:.1f})",
+        )
+
+    axes[0].plot(
+        c_hours,
+        c_hourly,
+        color="C2",
+        linestyle="--",
+        marker="s",
+        markersize=5,
+        linewidth=2.0,
+        label="Centralized optimum (benchmark)",
+    )
+    axes[1].plot(
+        c_hours,
+        c_cum,
+        color="C2",
+        linestyle="--",
+        marker="s",
+        markersize=5,
+        linewidth=2.0,
+        label=f"Centralized optimum (Total = {c_cum[-1]:.1f})",
+    )
+
+    axes[0].set_title(
+        f"Hourly request mismatch cost J(p(k)) across {param_label} ({fixed_context})"
+    )
+    axes[0].set_ylabel("Hourly cost J [bikes²]")
+    axes[0].yaxis.set_major_locator(MaxNLocator(integer=True))
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend(ncol=2, fontsize=8.5, loc="upper right")
+
+    axes[1].set_title(
+        f"Cumulative mismatch cost over 24 hours across {param_label} ({fixed_context})"
+    )
+    axes[1].set_ylabel("Cumulative cost [bikes²]")
+    axes[1].set_xlabel("Hour")
+    axes[1].set_xticks(range(cfg.HORIZON_HOURS))
+    axes[1].yaxis.set_major_locator(MaxNLocator(integer=True))
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend(fontsize=8.5, loc="upper left")
+
+    fig.suptitle(f"Active controller cost comparison across {param_label} ({fixed_context})")
+    fig.tight_layout()
+    out_path = output_dir / filename
+    fig.savefig(out_path, dpi=160)
+    plt.close(fig)
+    return out_path
+
+
 def main() -> None:
     output_dir = Path(cfg.OUTPUT_DIR)
     all_rows = (
@@ -803,7 +1146,8 @@ def main() -> None:
         print(f"Replicator optimality gap vs Centralized: {gap_pct:.2f}%")
 
     failure_rows = [
-        row for row in all_rows
+        row
+        for row in all_rows
         if row["rule"] == "no_allocation" and row["failure_inventory"] is not None
     ]
     if failure_rows:
