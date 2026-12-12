@@ -10,6 +10,7 @@ import colorsys
 import csv
 import itertools
 import math
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -68,17 +69,29 @@ def clip(value: float, lower: float, upper: float) -> float:
 
 
 def local_allocation_bounds(
-    inventory: List[int], demand: List[int], sigma: List[int]
+    inventory: List[int],
+    demand: List[int],
+    sigma: List[int],
+    relax_comfort: bool = False,
 ) -> Tuple[List[int], List[int]]:
-    """Equations (13)-(17): derive integer admissible bounds on unsigned p_i."""
+    """Equations (13)-(17): derive integer admissible bounds on unsigned p_i.
+
+    When relax_comfort=False, enforces the operational comfort band [0.2*C_i, 0.8*C_i].
+    When relax_comfort=True, relaxes station bounds to physical dock limits [0, C_i]
+    to preserve physical feasibility during extreme demand surges.
+    """
     lows, highs = [], []
     for i in range(cfg.N_STATIONS):
         cap = int(cfg.STATION_CAPACITY[i])
-        xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
-        xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
+        if relax_comfort:
+            xmin = 0
+            xmax = cap
+        else:
+            xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
+            xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
         q = int(cfg.PER_STATION_VISIT_LIMIT[i])
 
-        # Signed-control interval from comfort band and per-stop handling:
+        # Signed-control interval:
         # l_u = max(-q, xmin - x + D), h_u = min(q, xmax - x + D).
         l_u = max(-q, xmin - inventory[i] + demand[i])
         h_u = min(q, xmax - inventory[i] + demand[i])
@@ -110,6 +123,40 @@ def truck_feasible(
     return 0 <= next_b <= cfg.TRUCK_CAPACITY
 
 
+def is_admissible(
+    p: List[int],
+    lows: List[int],
+    highs: List[int],
+    sigma: List[int],
+    truck_inventory: int,
+    inventory: List[int],
+    demand: List[int],
+    require_comfort: bool = True,
+) -> bool:
+    """Equation (30): verify local bounds, handling cap, truck rack, and station bounds."""
+    n = cfg.N_STATIONS
+    if any(lows[i] > highs[i] for i in range(n)):
+        return False
+    if any(not (lows[i] <= p[i] <= highs[i]) for i in range(n)):
+        return False
+    if any(sigma[i] == 0 and p[i] != 0 for i in range(n)):
+        return False
+    if not truck_feasible(p, sigma, truck_inventory):
+        return False
+
+    for i in range(n):
+        cap = int(cfg.STATION_CAPACITY[i])
+        next_x = inventory[i] + sigma[i] * p[i] - demand[i]
+        if not (0 <= next_x <= cap):
+            return False
+        if require_comfort:
+            xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
+            xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
+            if not (xmin <= next_x <= xmax):
+                return False
+    return True
+
+
 def integerize_allocation(
     p_float: List[float],
     lows: List[int],
@@ -121,7 +168,6 @@ def integerize_allocation(
 
     Start at the mandatory integer lower bounds, then add units in descending
     fractional/continuous preference order while all coupled truck constraints hold.
-    This is a feasibility-preserving integer rounding step, not another controller.
     """
     if any(lows[i] > highs[i] for i in range(cfg.N_STATIONS)):
         return None
@@ -129,14 +175,12 @@ def integerize_allocation(
     if not truck_feasible(p, sigma, truck_inventory):
         return None
 
-    # Give priority to stations whose continuous solution is furthest above floor.
     candidates = []
     for i in range(cfg.N_STATIONS):
         target = clip(p_float[i], lows[i], highs[i])
         candidates.append((target - math.floor(target), target, i))
     candidates.sort(reverse=True)
 
-    # Repeated passes allow several extra bikes per station, up to its upper bound.
     changed = True
     while changed:
         changed = False
@@ -165,16 +209,127 @@ def truck_penalty(b_pred: float) -> float:
 
 def compute_requests_and_bounds(
     inventory: List[int], demand: List[int], reference: List[int]
-) -> Tuple[List[int], List[int], List[int], List[int]]:
-    """Equations (13)-(22): compute direction sigma, requests r_i, and bounds [l_i, h_i]."""
+) -> Tuple[List[int], List[int], List[int], List[int], bool]:
+    """Equations (13)-(22) with automatic comfort-band relaxation if strictly infeasible.
+
+    Returns (sigma, requests, lows, highs, used_relaxed_bounds).
+    """
     n = cfg.N_STATIONS
     predicted = [inventory[i] - demand[i] for i in range(n)]
     error = [reference[i] - predicted[i] for i in range(n)]
     sigma = [1 if e > 0 else (-1 if e < 0 else 0) for e in error]
     tau = cfg.REQUEST_TIME_CONSTANT
     requests = [round_int(abs(e) / tau) for e in error]
-    lows, highs = local_allocation_bounds(inventory, demand, sigma)
-    return sigma, requests, lows, highs
+
+    # 1. Try strict operational comfort bounds [0.2*C_i, 0.8*C_i]
+    lows, highs = local_allocation_bounds(inventory, demand, sigma, relax_comfort=False)
+    strict_ok = (
+        sum(lows) <= cfg.HOURLY_HANDLING_CAPACITY
+        and all(lows[i] <= highs[i] for i in range(n))
+        and truck_feasible(lows, sigma, cfg.INITIAL_TRUCK_INVENTORY if False else 0) is not None
+    )
+    if strict_ok:
+        return sigma, requests, lows, highs, False
+
+    # 2. Relax to physical dock bounds [0, C_i] to preserve feasibility
+    lows_rel, highs_rel = local_allocation_bounds(
+        inventory, demand, sigma, relax_comfort=True
+    )
+    return sigma, requests, lows_rel, highs_rel, True
+
+
+def compute_feasible_bounds(
+    inventory: List[int],
+    demand: List[int],
+    reference: List[int],
+    truck_inventory: int,
+) -> Tuple[List[int], List[int], List[int], List[int], bool]:
+    """Compute bounds, relaxing comfort bands to [0, C_i] if strict comfort is infeasible."""
+    n = cfg.N_STATIONS
+    predicted = [inventory[i] - demand[i] for i in range(n)]
+    error = [reference[i] - predicted[i] for i in range(n)]
+    sigma = [1 if e > 0 else (-1 if e < 0 else 0) for e in error]
+    tau = cfg.REQUEST_TIME_CONSTANT
+    requests = [round_int(abs(e) / tau) for e in error]
+
+    lows, highs = local_allocation_bounds(inventory, demand, sigma, relax_comfort=False)
+    if (
+        sum(lows) <= cfg.HOURLY_HANDLING_CAPACITY
+        and all(lows[i] <= highs[i] for i in range(n))
+        and integerize_allocation([float(v) for v in lows], lows, highs, sigma, truck_inventory) is not None
+    ):
+        return sigma, requests, lows, highs, False
+
+    # Relax comfort bands to physical limits [0, C_i]
+    lows_rel, highs_rel = local_allocation_bounds(inventory, demand, sigma, relax_comfort=True)
+    return sigma, requests, lows_rel, highs_rel, True
+
+
+def proportional_allocate(
+    inventory: List[int],
+    demand: List[int],
+    reference: List[int],
+    truck_inventory: int,
+) -> Tuple[List[int], List[int], List[int], List[float], bool]:
+    """Baseline 2 & safety fallback (Section 4.2): proportional capacity distribution.
+
+    1. Clip requests to admissible bounds [l_i, h_i].
+    2. Scale proportionally if total moves exceed P.
+    3. Scale the binding direction (deliveries or pickups) if truck rack limits [0, M]
+       would be exceeded, then integerize within bounds.
+    """
+    n = cfg.N_STATIONS
+    sigma, requests, lows, highs, relaxed = compute_feasible_bounds(
+        inventory, demand, reference, truck_inventory
+    )
+
+    if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
+        lows[i] > highs[i] for i in range(n)
+    ):
+        return [0] * n, sigma, requests, [0.0] * n, False
+
+    p_float = [clip(float(requests[i]), lows[i], highs[i]) for i in range(n)]
+    P = float(cfg.HOURLY_HANDLING_CAPACITY)
+    total = sum(p_float)
+    if total > P and total > 0.0:
+        scale_p = P / total
+        p_float = [
+            clip(p_float[i] * scale_p, lows[i], highs[i]) for i in range(n)
+        ]
+
+    # Enforce onboard truck rack constraint: 0 <= b - sum(sigma_i * p_i) <= M
+    deliveries = sum(p_float[i] for i in range(n) if sigma[i] == 1)
+    pickups = sum(p_float[i] for i in range(n) if sigma[i] == -1)
+    net_delivery = deliveries - pickups
+
+    if net_delivery > truck_inventory and deliveries > 0.0:
+        max_deliveries = truck_inventory + pickups
+        deliv_scale = max(0.0, min(1.0, max_deliveries / deliveries))
+        for i in range(n):
+            if sigma[i] == 1:
+                p_float[i] = clip(p_float[i] * deliv_scale, lows[i], highs[i])
+    elif -net_delivery > (cfg.TRUCK_CAPACITY - truck_inventory) and pickups > 0.0:
+        max_pickups = (cfg.TRUCK_CAPACITY - truck_inventory) + deliveries
+        pick_scale = max(0.0, min(1.0, max_pickups / pickups))
+        for i in range(n):
+            if sigma[i] == -1:
+                p_float[i] = clip(p_float[i] * pick_scale, lows[i], highs[i])
+
+    p_int = integerize_allocation(p_float, lows, highs, sigma, truck_inventory)
+    if p_int is None:
+        return [0] * n, sigma, requests, p_float, False
+
+    ok = is_admissible(
+        p_int,
+        lows,
+        highs,
+        sigma,
+        truck_inventory,
+        inventory,
+        demand,
+        require_comfort=not relaxed,
+    )
+    return p_int, sigma, requests, p_float, ok
 
 
 def replicator_allocate(
@@ -182,17 +337,24 @@ def replicator_allocate(
     demand: List[int],
     reference: List[int],
     truck_inventory: int,
-) -> Tuple[List[int], List[int], List[int], List[float], float, List[float]]:
-    """Compute one-hour allocation using equations (19)-(29), then verify feasibility."""
+) -> Tuple[List[int], List[int], List[int], List[float], float, List[float], int, int, float, bool]:
+    """Compute one-hour allocation using equations (19)-(30) with admissibility check.
+
+    Returns:
+        (p_int, sigma, requests, p_float, final_gap, gap_history,
+         iterations_run, scalars_exchanged, elapsed_sec, admissible_ok)
+    """
+    t_start = time.perf_counter()
     n = cfg.N_STATIONS
-    sigma, requests, lows, highs = compute_requests_and_bounds(
-        inventory, demand, reference
+    sigma, requests, lows, highs, relaxed = compute_feasible_bounds(
+        inventory, demand, reference, truck_inventory
     )
 
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
         lows[i] > highs[i] for i in range(n)
     ):
-        return [0] * n, sigma, requests, [0.0] * n, 0.0, []
+        elapsed = time.perf_counter() - t_start
+        return [0] * n, sigma, requests, [0.0] * n, 0.0, [], 0, 0, elapsed, False
 
     P = cfg.HOURLY_HANDLING_CAPACITY
     p = [0.0] * n
@@ -206,7 +368,9 @@ def replicator_allocate(
     p = [v * P / total for v in p]
     slack = P - sum(p)
 
-    def _compute_nash_gap(p_vec: List[float], s_val: float, benefits: List[float], f_bar: float) -> float:
+    def _compute_nash_gap(
+        p_vec: List[float], s_val: float, benefits: List[float], f_bar: float
+    ) -> float:
         gap = 0.0
         for i in range(n):
             if highs[i] <= 0:
@@ -224,8 +388,10 @@ def replicator_allocate(
     weights = cfg.ALLOCATION_WEIGHT
     gap_history: List[float] = []
     final_gap = 0.0
+    iterations_run = 0
+    alpha_broadcasts = 0
 
-    for _ in range(cfg.REPLICATOR_ROUNDS):
+    for rnd in range(cfg.REPLICATOR_ROUNDS):
         b_pred = truck_inventory - sum(sigma[i] * p[i] for i in range(n))
         penalty = truck_penalty(b_pred)
         benefits = [
@@ -248,8 +414,10 @@ def replicator_allocate(
         else:
             denominator = s_box - sum(lows)
             alpha = (P - sum(lows)) / denominator if denominator > 0 else 0.0
+            alpha_broadcasts += 1
         p = [lows[i] + alpha * (p_box[i] - lows[i]) for i in range(n)]
         slack = max(0.0, P - sum(p))
+        iterations_run = rnd + 1
 
     # Final post-update Nash gap
     b_pred = truck_inventory - sum(sigma[i] * p[i] for i in range(n))
@@ -263,9 +431,37 @@ def replicator_allocate(
 
     p_int = integerize_allocation(p, lows, highs, sigma, truck_inventory)
     if p_int is None:
+        admissible_ok = False
         p_int = [0] * n
+    else:
+        admissible_ok = is_admissible(
+            p_int,
+            lows,
+            highs,
+            sigma,
+            truck_inventory,
+            inventory,
+            demand,
+            require_comfort=not relaxed,
+        )
 
-    return p_int, sigma, requests, [float(v) for v in p], final_gap, gap_history
+    # Uplink: 2 scalars/station (p_i, f_i); Downlink: 2 broadcast scalars (f_bar, b_pred) + alpha if active
+    scalars_exchanged = (2 * n + 2) * iterations_run + alpha_broadcasts
+    elapsed = time.perf_counter() - t_start
+
+    return (
+        p_int,
+        sigma,
+        requests,
+        [float(v) for v in p],
+        final_gap,
+        gap_history,
+        iterations_run,
+        scalars_exchanged,
+        elapsed,
+        admissible_ok,
+    )
+
 
 def centralized_allocate(
     inventory: List[int],
@@ -281,8 +477,8 @@ def centralized_allocate(
     - 0 <= b(k) - sum_i sigma_i p_i <= M
     """
     n = cfg.N_STATIONS
-    sigma, requests, lows, highs = compute_requests_and_bounds(
-        inventory, demand, reference
+    sigma, requests, lows, highs, _ = compute_feasible_bounds(
+        inventory, demand, reference, truck_inventory
     )
 
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
@@ -347,6 +543,7 @@ def centralized_allocate(
         p_int = [0] * n
     return p_int, sigma, requests, p_cont
 
+
 def hour_records(
     rule: str,
     hour: int,
@@ -364,6 +561,11 @@ def hour_records(
     failure_inventory: List[int | None] | None = None,
     nash_gap: float = 0.0,
     nash_gap_history: List[float] | None = None,
+    iterations: int = 0,
+    scalars_exchanged: int = 0,
+    negotiation_seconds: float = 0.0,
+    admissible: bool = True,
+    fallback_used: bool = False,
 ) -> List[dict]:
     station_costs = [
         cfg.ALLOCATION_WEIGHT[i] * (p[i] - requests[i]) ** 2
@@ -393,12 +595,19 @@ def hour_records(
             "J_mismatch_total_hour": total_cost,
             "nash_gap": nash_gap,
             "nash_gap_history": nash_gap_history if nash_gap_history is not None else [],
+            "iterations": iterations,
+            "scalars_exchanged": scalars_exchanged,
+            "negotiation_seconds": negotiation_seconds,
+            "admissible": admissible,
+            "fallback_used": fallback_used,
         }
         for i in range(cfg.N_STATIONS)
     ]
+
+
 def simulate_rule(rule: str) -> List[dict]:
     """Run one policy; no-allocation ends at its first infeasible hour."""
-    if rule not in ("no_allocation", "replicator", "centralized"):
+    if rule not in ("no_allocation", "proportional", "replicator", "centralized"):
         raise ValueError(f"Unknown rule: {rule}")
 
     inventory = [int(v) for v in cfg.INITIAL_INVENTORY]
@@ -461,21 +670,58 @@ def simulate_rule(rule: str) -> List[dict]:
                         no_allocation_requests,
                         no_allocation_actual_end,
                         truck_inventory,
-                        failure_inventory,
+                        failure_inventory=failure_inventory,
+                        admissible=False,
                     )
                 )
                 break
 
         nash_gap = 0.0
         nash_gap_history: List[float] = []
+        iterations = 0
+        scalars_exchanged = 0
+        negotiation_seconds = 0.0
+        admissible_ok = True
+        fallback_used = False
+
         if rule == "replicator":
-            p, sigma, requests, _, nash_gap, nash_gap_history = replicator_allocate(
+            (
+                p,
+                sigma,
+                requests,
+                _,
+                nash_gap,
+                nash_gap_history,
+                iterations,
+                scalars_exchanged,
+                negotiation_seconds,
+                admissible_ok,
+            ) = replicator_allocate(inventory, demand, reference, truck_inventory)
+
+            # Section 3.6: if replicator fails is_admissible, invoke proportional fallback
+            if not admissible_ok:
+                fallback_used = True
+                p_fb, sigma_fb, requests_fb, _, fb_ok = proportional_allocate(
+                    inventory, demand, reference, truck_inventory
+                )
+                if fb_ok:
+                    p, sigma, requests = p_fb, sigma_fb, requests_fb
+                else:
+                    # No feasible allocation exists: issue zero movement
+                    p = [0] * cfg.N_STATIONS
+
+        elif rule == "proportional":
+            p, sigma, requests, _, admissible_ok = proportional_allocate(
                 inventory, demand, reference, truck_inventory
             )
+            if not admissible_ok:
+                p = [0] * cfg.N_STATIONS
+
         elif rule == "centralized":
             p, sigma, requests, _ = centralized_allocate(
                 inventory, demand, reference, truck_inventory
             )
+
         else:
             # Equation (31): disabled truck, p_i = u_i = 0.
             p = [0] * cfg.N_STATIONS
@@ -534,6 +780,11 @@ def simulate_rule(rule: str) -> List[dict]:
                 next_truck,
                 nash_gap=nash_gap,
                 nash_gap_history=nash_gap_history,
+                iterations=iterations,
+                scalars_exchanged=scalars_exchanged,
+                negotiation_seconds=negotiation_seconds,
+                admissible=admissible_ok,
+                fallback_used=fallback_used,
             )
         )
 
@@ -541,6 +792,107 @@ def simulate_rule(rule: str) -> List[dict]:
         truck_inventory = next_truck
 
     return rows
+
+
+def compute_performance_metrics(
+    all_rows: List[dict],
+) -> Dict[str, Dict[str, float | int | str]]:
+    """Compute all Section 6 performance metrics (Equations 39-44) for each rule."""
+    rules_present = []
+    for r in ("no_allocation", "proportional", "replicator", "centralized"):
+        if any(row["rule"] == r for row in all_rows):
+            rules_present.append(r)
+
+    metrics: Dict[str, Dict[str, float | int | str]] = {}
+    for rule in rules_present:
+        rows = [r for r in all_rows if r["rule"] == rule]
+        hourly_costs = {r["hour"]: float(r["J_mismatch_total_hour"]) for r in rows}
+        n_intervals = len(hourly_costs)
+
+        # Eq. (39): J_daily
+        j_daily = sum(hourly_costs.values())
+
+        # Eqs. (41)-(43): Bicing service metrics over evaluated station-hours
+        h_empty = 0
+        h_full = 0
+        h_comfort = 0
+        total_moved = 0.0
+
+        for r in rows:
+            st_idx = int(r["station"].split("_")[1]) - 1
+            cap = int(cfg.STATION_CAPACITY[st_idx])
+            xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
+            xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
+            x_end = int(r["inventory_end"])
+
+            if x_end == 0:
+                h_empty += 1
+            if x_end == cap:
+                h_full += 1
+            if x_end < xmin or x_end > xmax:
+                h_comfort += 1
+            total_moved += abs(int(r["truck_action"]))
+
+        # Eq. (44): Truck utilization U_truck
+        u_truck = total_moved / (cfg.HORIZON_HOURS * cfg.HOURLY_HANDLING_CAPACITY)
+
+        # Section 6.3: Algorithm, communication & fallback metrics
+        by_hour_meta = {}
+        for r in rows:
+            h_idx = int(r["hour"])
+            if h_idx not in by_hour_meta:
+                by_hour_meta[h_idx] = r
+
+        mean_nash_gap = (
+            sum(float(m["nash_gap"]) for m in by_hour_meta.values()) / n_intervals
+            if n_intervals > 0
+            else 0.0
+        )
+        mean_iters = (
+            sum(int(m["iterations"]) for m in by_hour_meta.values()) / n_intervals
+            if n_intervals > 0
+            else 0.0
+        )
+        scalars_per_hr = (
+            sum(int(m["scalars_exchanged"]) for m in by_hour_meta.values()) / n_intervals
+            if n_intervals > 0
+            else 0.0
+        )
+        total_time_ms = 1000.0 * sum(
+            float(m["negotiation_seconds"]) for m in by_hour_meta.values()
+        )
+        n_admissible = sum(1 for m in by_hour_meta.values() if m["admissible"])
+        n_fallback = sum(1 for m in by_hour_meta.values() if m["fallback_used"])
+        pass_rate_pct = 100.0 * n_admissible / n_intervals if n_intervals > 0 else 0.0
+        fallback_rate_pct = 100.0 * n_fallback / n_intervals if n_intervals > 0 else 0.0
+
+        metrics[rule] = {
+            "hours_evaluated": n_intervals,
+            "J_daily": j_daily,
+            "H_empty": h_empty,
+            "H_full": h_full,
+            "H_comfort": h_comfort,
+            "U_truck": u_truck,
+            "mean_nash_gap": mean_nash_gap,
+            "mean_iterations": mean_iters,
+            "scalars_per_hr": scalars_per_hr,
+            "negotiation_time_ms": total_time_ms,
+            "admissibility_pass_pct": pass_rate_pct,
+            "fallback_count": n_fallback,
+            "fallback_rate_pct": fallback_rate_pct,
+        }
+
+    # Eq. (40): Optimality Gap (%) relative to Centralized
+    if "centralized" in metrics:
+        j_cent = float(metrics["centralized"]["J_daily"])
+        for rule, m in metrics.items():
+            j_val = float(m["J_daily"])
+            if j_cent > 0.0:
+                m["optimality_gap_pct"] = f"{100.0 * (j_val - j_cent) / j_cent:.2f}%"
+            else:
+                m["optimality_gap_pct"] = f"N/A (diff={j_val - j_cent:+.2f})"
+
+    return metrics
 
 
 def write_csv(rows: List[dict], output_dir: Path) -> None:
@@ -573,16 +925,17 @@ def adjust_color_intensity(
 # ---------------------------------------------------------------------------
 
 def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
-    """Plot policy inventories (No allocation, Replicator, Centralized) vs reference."""
+    """Plot policy inventories (No allocation, Proportional, Replicator, Centralized) vs reference."""
     output_dir.mkdir(parents=True, exist_ok=True)
     fig, axes = plt.subplots(2, 1, figsize=(13.5, 10.5), sharex=True)
 
     rule_styles = (
-        ("no_allocation", "No allocation", "-", "o", 0.65, 1.5),
+        ("no_allocation", "No allocation", "-", "o", 0.55, 1.4),
+        ("proportional", "Proportional", "--", "^", 0.85, 1.5),
         ("replicator", "Replicator", "-.", None, 1.45, 1.9),
-        ("centralized", "Centralized", ":", "s", 1.05, 1.7),
+        ("centralized", "Centralized", ":", "s", 1.10, 1.7),
     )
-    items_per_station = 2 + len(rule_styles)  # Capacity, Reference, + 3 policies = 5
+    items_per_station = 2 + len(rule_styles)  # Capacity, Reference, + 4 policies = 6
 
     for ax, group, title in [
         (axes[0], "uphill", "Uphill stations"),
@@ -625,7 +978,7 @@ def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
             legend_handles.append(h_ref)
             legend_labels.append(f"Reference - {station}")
 
-            # 3. No allocation, 4. Replicator, 5. Centralized
+            # 3. Policies
             for rule, label, linestyle, marker, intensity, lw in rule_styles:
                 selected = [
                     r for r in all_rows
@@ -663,14 +1016,13 @@ def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
             )
             legend_handles.append(h_fail)
             legend_labels.append("no-allocation infeasible")
-            # Pad column to match the 5 rows per station so station columns never shift
             for _ in range(items_per_station - 1):
                 legend_handles.append(plt.Line2D([], [], linestyle="none"))
                 legend_labels.append("")
             n_cols += 1
 
         y_min, y_max = ax.get_ylim()
-        ax.set_ylim(y_min, y_max + 5.5)
+        ax.set_ylim(y_min, y_max + 6.5)
         ax.set_title(title)
         ax.set_ylabel("Bikes")
         ax.grid(True, alpha=0.3)
@@ -679,28 +1031,31 @@ def plot_inventories(all_rows: List[dict], output_dir: Path) -> None:
             legend_labels,
             ncol=n_cols,
             loc="upper right",
-            fontsize=8.5,
+            fontsize=8.0,
             columnspacing=1.2,
         )
 
     axes[-1].set_xlabel("Hour")
     axes[-1].set_xticks(range(cfg.HORIZON_HOURS))
-    fig.suptitle("Station inventory: No allocation vs Replicator vs Centralized")
+    fig.suptitle(
+        "Station inventory: No allocation vs Proportional vs Replicator vs Centralized"
+    )
     fig.tight_layout()
     fig.savefig(output_dir / cfg.PLOT_FILENAME, dpi=160)
     plt.close(fig)
 
 
 def plot_costs(all_rows: List[dict], output_dir: Path) -> None:
-    """Plot hourly and cumulative mismatch cost J across all three methods."""
+    """Plot hourly and cumulative mismatch cost J across all four methods."""
     output_dir.mkdir(parents=True, exist_ok=True)
     cost_plot_name = getattr(cfg, "COST_PLOT_FILENAME", "cost_comparison.png")
 
     fig, axes = plt.subplots(2, 1, figsize=(11, 7.5), sharex=True)
     styles = (
         ("no_allocation", "No allocation (stops at failure)", "C3", "-", "o"),
+        ("proportional", "Proportional (heuristic)", "C1", "--", "^"),
         ("replicator", "Replicator (distributed)", "C0", "-.", "d"),
-        ("centralized", "Centralized optimum (benchmark)", "C2", "--", "s"),
+        ("centralized", "Centralized optimum (benchmark)", "C2", ":", "s"),
     )
 
     for rule, label, color, linestyle, marker in styles:
@@ -745,14 +1100,16 @@ def plot_costs(all_rows: List[dict], output_dir: Path) -> None:
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(fontsize=9)
 
-    fig.suptitle("Mismatch cost comparison: No allocation vs Replicator vs Centralized")
+    fig.suptitle(
+        "Mismatch cost comparison: No allocation vs Proportional vs Replicator vs Centralized"
+    )
     fig.tight_layout()
     fig.savefig(output_dir / cost_plot_name, dpi=160)
     plt.close(fig)
 
 
 def plot_controller_costs(all_rows: List[dict], output_dir: Path) -> None:
-    """Zoomed-in cost comparison between Replicator and Centralized only."""
+    """Zoomed-in cost comparison across active controllers (Proportional, Replicator, Centralized)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     zoom_plot_name = getattr(
         cfg, "CONTROLLER_COST_PLOT_FILENAME", "cost_replicator_vs_centralized.png"
@@ -760,8 +1117,9 @@ def plot_controller_costs(all_rows: List[dict], output_dir: Path) -> None:
 
     fig, axes = plt.subplots(2, 1, figsize=(11, 7.5), sharex=True)
     styles = (
+        ("proportional", "Proportional (heuristic)", "C1", "--", "^"),
         ("replicator", "Replicator (distributed)", "C0", "-.", "d"),
-        ("centralized", "Centralized optimum (benchmark)", "C2", "--", "s"),
+        ("centralized", "Centralized optimum (benchmark)", "C2", ":", "s"),
     )
 
     for rule, label, color, linestyle, marker in styles:
@@ -808,7 +1166,9 @@ def plot_controller_costs(all_rows: List[dict], output_dir: Path) -> None:
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(fontsize=9)
 
-    fig.suptitle("Active controller cost comparison: Replicator vs Centralized")
+    fig.suptitle(
+        "Active controller cost comparison: Proportional vs Replicator vs Centralized"
+    )
     fig.tight_layout()
     fig.savefig(output_dir / zoom_plot_name, dpi=160)
     plt.close(fig)
@@ -836,7 +1196,13 @@ def plot_hourly_nash_gap(
 
     fig, ax = plt.subplots(figsize=(8, 3.6), constrained_layout=True)
     ax.plot(hours, gaps, marker="o", linewidth=1.8, color="#168a83", label="Final Nash gap")
-    ax.axhline(cfg.REPLICATOR_TOLERANCE, color="#d97732", linestyle="--", linewidth=1.2, label="Stopping tolerance")
+    ax.axhline(
+        cfg.REPLICATOR_TOLERANCE,
+        color="#d97732",
+        linestyle="--",
+        linewidth=1.2,
+        label="Stopping tolerance",
+    )
     ax.set_xlabel("Hour of day [h]")
     ax.set_ylabel("Final Nash gap [bikes]")
     ax.set_title(f"Hourly convergence residual (Nash gap){title_suffix}")
@@ -879,22 +1245,30 @@ def plot_sweep_nash_gap(
         mean_gaps.append(float(np.mean(final_gaps)))
         max_gaps.append(float(np.max(final_gaps)))
 
-        # Inner-loop trace for the selected peak hour
         if target_hour in by_hour and "nash_gap_history" in by_hour[target_hour]:
-            hist = np.maximum(np.asarray(by_hour[target_hour]["nash_gap_history"], dtype=float), 1e-12)
+            hist = np.maximum(
+                np.asarray(by_hour[target_hour]["nash_gap_history"], dtype=float),
+                1e-12,
+            )
             rounds = np.arange(1, len(hist) + 1)
             axes[0].plot(rounds, hist, linewidth=1.7, label=f"{param_label} = {val:g}")
 
     axes[0].set_yscale("log")
     axes[0].set_xlabel("Inner negotiation round t")
     axes[0].set_ylabel("Nash gap (log scale)")
-    axes[0].set_title(f"Inner-loop convergence at rush hour k = {target_hour} ({fixed_context})")
+    axes[0].set_title(
+        f"Inner-loop convergence at rush hour k = {target_hour} ({fixed_context})"
+    )
     axes[0].grid(True, which="both", alpha=0.25)
     axes[0].legend(ncol=2, fontsize=8.5)
 
     x_pos = np.arange(len(keys))
-    axes[1].plot(x_pos, mean_gaps, marker="o", linewidth=1.8, color="#168a83", label="24h mean Nash gap")
-    axes[1].plot(x_pos, max_gaps, marker="s", linewidth=1.8, color="#d97732", label="24h peak Nash gap")
+    axes[1].plot(
+        x_pos, mean_gaps, marker="o", linewidth=1.8, color="#168a83", label="24h mean Nash gap"
+    )
+    axes[1].plot(
+        x_pos, max_gaps, marker="s", linewidth=1.8, color="#d97732", label="24h peak Nash gap"
+    )
     axes[1].set_xticks(x_pos, [f"{v:g}" for v in keys])
     axes[1].set_xlabel(f"Swept parameter ({param_label})")
     axes[1].set_ylabel("End-of-hour Nash gap")
@@ -937,7 +1311,6 @@ def plot_sweep_inventories(
         capacity = cfg.STATION_CAPACITY[station_index]
         st_type = "Uphill" if station_index in cfg.UPHILL_STATIONS else "Downhill"
 
-        # Capacity band
         ax.axhline(
             capacity,
             color="gray",
@@ -947,7 +1320,6 @@ def plot_sweep_inventories(
             label=f"Capacity ({capacity})",
         )
 
-        # Target reference
         references = [
             reference_at_hour((hour + 1) % cfg.HORIZON_HOURS)[station_index]
             for hour in range(cfg.HORIZON_HOURS)
@@ -961,7 +1333,6 @@ def plot_sweep_inventories(
             label="Target reference",
         )
 
-        # Centralized benchmark
         c_selected = sorted(
             (r for r in central_rows if r["station"] == station),
             key=lambda r: r["hour"],
@@ -977,7 +1348,6 @@ def plot_sweep_inventories(
             label="Centralized",
         )
 
-        # Replicator across swept parameter values (shades of blue)
         for val, color in zip(param_sorted, blues):
             r_selected = sorted(
                 (r for r in sweep_rows[val] if r["station"] == station),
@@ -1115,6 +1485,7 @@ def main() -> None:
     output_dir = Path(cfg.OUTPUT_DIR)
     all_rows = (
         simulate_rule("no_allocation")
+        + simulate_rule("proportional")
         + simulate_rule("replicator")
         + simulate_rule("centralized")
     )
@@ -1123,27 +1494,24 @@ def main() -> None:
     plot_costs(all_rows, output_dir)
     plot_controller_costs(all_rows, output_dir)
 
-    totals = {}
-    for rule in ("no_allocation", "replicator", "centralized"):
-        rows = [r for r in all_rows if r["rule"] == rule]
-        if rows:
-            hourly_costs = {
-                row["hour"]: row["J_mismatch_total_hour"] for row in rows
-            }
-            total_cost = sum(hourly_costs.values())
-            totals[rule] = total_cost
-            print(
-                f"{rule}: J mismatch over {len(hourly_costs)} hours = "
-                f"{total_cost:.2f}"
-            )
-
-    if "replicator" in totals and "centralized" in totals and totals["centralized"] > 0:
-        gap_pct = (
-            100.0
-            * (totals["replicator"] - totals["centralized"])
-            / totals["centralized"]
+    metrics = compute_performance_metrics(all_rows)
+    header = (
+        f"{'Method':<15} | {'Hrs':>3} | {'J_daily':>8} | {'Gap':>9} | "
+        f"{'H_emp':>5} | {'H_full':>6} | {'H_comf':>6} | {'U_truck':>7} | "
+        f"{'NashGap':>8} | {'Scalars/h':>9} | {'Pass%':>6} | {'Fallback%':>9}"
+    )
+    print("\n" + header)
+    print("-" * len(header))
+    for rule, m in metrics.items():
+        print(
+            f"{rule:<15} | {m['hours_evaluated']:>3d} | {m['J_daily']:>8.2f} | "
+            f"{str(m.get('optimality_gap_pct', '0.00%')):>9} | "
+            f"{m['H_empty']:>5d} | {m['H_full']:>6d} | {m['H_comfort']:>6d} | "
+            f"{m['U_truck']:>7.3f} | {m['mean_nash_gap']:>8.4f} | "
+            f"{m['scalars_per_hr']:>9.1f} | {m['admissibility_pass_pct']:>5.1f}% | "
+            f"{m['fallback_rate_pct']:>8.1f}%"
         )
-        print(f"Replicator optimality gap vs Centralized: {gap_pct:.2f}%")
+    print()
 
     failure_rows = [
         row
