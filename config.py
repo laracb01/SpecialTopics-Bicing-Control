@@ -122,7 +122,8 @@ DOWNHILL_DEMAND_PROFILE = {
 }
 
 OUTPUT_DIR = "results"
-CSV_FILENAME = "hourly_station_results.csv"
+CSV_FILENAME = "fixed_hourly_station_results.csv"
+METRICS_CSV_FILENAME = "fixed_performance_metrics_table.csv"
 PLOT_FILENAME = "fixed_station_inventory.png"  
 COST_PLOT_FILENAME = "fixed_cost_comparison.png"
 CONTROLLER_COST_PLOT_FILENAME = "fixed_cost_replicator_vs_centralized.png"

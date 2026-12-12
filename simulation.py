@@ -1174,6 +1174,124 @@ def plot_controller_costs(all_rows: List[dict], output_dir: Path) -> None:
     plt.close(fig)
 
 
+def write_metrics_csv(
+    metrics: Dict[str, Dict[str, float | int | str]], output_dir: Path
+) -> Path:
+    """Save the Section 6 summary metrics table as a CSV file."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / "fixed_performance_metrics_table.csv"
+    if not metrics:
+        return out_path
+
+    columns = [
+        "method",
+        "hours_evaluated",
+        "J_daily",
+        "optimality_gap_pct",
+        "H_empty",
+        "H_full",
+        "H_comfort",
+        "U_truck",
+        "mean_nash_gap",
+        "mean_iterations",
+        "scalars_per_hr",
+        "negotiation_time_ms",
+        "admissibility_pass_pct",
+        "fallback_count",
+        "fallback_rate_pct",
+    ]
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for rule, m in metrics.items():
+            row = {"method": rule, **m}
+            writer.writerow(row)
+    return out_path
+
+
+def plot_metrics_table(
+    metrics: Dict[str, Dict[str, float | int | str]],
+    output_dir: Path,
+    filename: str = "performance_metrics_table.png",
+) -> Path:
+    """Render the Section 6 performance metrics table as a clean report-ready PNG."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / filename
+
+    col_labels = [
+        "Method",
+        "Hrs",
+        "J_daily",
+        "Gap",
+        "H_emp",
+        "H_full",
+        "H_comf",
+        "U_truck",
+        "NashGap",
+        "Scalars/h",
+        "Pass%",
+        "Fallback%",
+    ]
+    display_names = {
+        "no_allocation": "No allocation",
+        "proportional": "Proportional",
+        "replicator": "Replicator",
+        "centralized": "Centralized",
+    }
+
+    cell_text = []
+    for rule, m in metrics.items():
+        cell_text.append([
+            display_names.get(rule, rule),
+            f"{int(m['hours_evaluated'])}",
+            f"{float(m['J_daily']):.2f}",
+            str(m.get("optimality_gap_pct", "0.00%")),
+            f"{int(m['H_empty'])}",
+            f"{int(m['H_full'])}",
+            f"{int(m['H_comfort'])}",
+            f"{float(m['U_truck']):.3f}",
+            f"{float(m['mean_nash_gap']):.4f}",
+            f"{float(m['scalars_per_hr']):.1f}",
+            f"{float(m['admissibility_pass_pct']):.1f}%",
+            f"{float(m['fallback_rate_pct']):.1f}%",
+        ])
+
+    fig, ax = plt.subplots(figsize=(12.5, 1.3 + 0.45 * len(cell_text)))
+    ax.axis("off")
+
+    table = ax.table(
+        cellText=cell_text,
+        colLabels=col_labels,
+        cellLoc="center",
+        loc="center",
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(9.5)
+    table.scale(1.0, 1.55)
+
+    # Style header and alternating rows
+    for (row_idx, col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#cccccc")
+        if row_idx == 0:
+            cell.set_facecolor("#2b5c8f")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        else:
+            if col_idx == 0:
+                cell.get_text().set_weight("bold")
+            cell.set_facecolor("#f7f9fc" if row_idx % 2 == 1 else "white")
+
+    ax.set_title(
+        "Section 6 Quantitative Performance & Implementation Metrics",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=10,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
 # ---------------------------------------------------------------------------
 # Parameter-sweep plots (triggered by sweep_h.py / sweep_L.py)
 # ---------------------------------------------------------------------------
@@ -1495,6 +1613,8 @@ def main() -> None:
     plot_controller_costs(all_rows, output_dir)
 
     metrics = compute_performance_metrics(all_rows)
+    metrics_csv_path = write_metrics_csv(metrics, output_dir)
+    metrics_img_path = plot_metrics_table(metrics, output_dir)
     header = (
         f"{'Method':<15} | {'Hrs':>3} | {'J_daily':>8} | {'Gap':>9} | "
         f"{'H_emp':>5} | {'H_full':>6} | {'H_comf':>6} | {'U_truck':>7} | "
@@ -1530,6 +1650,8 @@ def main() -> None:
     print(f"Saved: {output_dir / cfg.PLOT_FILENAME}")
     print(f"Saved: {output_dir / cost_plot_name}")
     print(f"Saved: {output_dir / zoom_plot_name}")
+    print(f"Saved: {metrics_csv_path}")
+    print(f"Saved: {metrics_img_path}")
 
 
 if __name__ == "__main__":
