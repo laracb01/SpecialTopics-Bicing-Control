@@ -168,6 +168,8 @@ def integerize_allocation(
 
     Start at the mandatory integer lower bounds, then add units in descending
     fractional/continuous preference order while all coupled truck constraints hold.
+    
+    Example: two stations with continuous p=[2.7, 1.3], lows=[2, 1], highs=[3, 2], q = 2. The first pass adds one unit to station 1 because it has highest fractional part (2.7->3), then adds one unit to station 2 (1.3->2) in the second pass. We have reached the upper bounds and the q limit, so the final integer allocation is [3, 2]. 
     """
     if any(lows[i] > highs[i] for i in range(cfg.N_STATIONS)):
         return None
@@ -339,6 +341,14 @@ def replicator_allocate(
     truck_inventory: int,
 ) -> Tuple[List[int], List[int], List[int], List[float], float, List[float], int, int, float, bool]:
     """Compute one-hour allocation using equations (19)-(30) with admissibility check.
+    
+    It does so in these steps:
+    1. Compute station requests and admissible bounds (l_i, h_i) using equations (13)-(22).
+    2. Initialize p_i to the lower bounds l_i, then scale proportionally to fill the hourly handling capacity P.
+    3. Iterate the replicator dynamics (19)-(30) for a fixed number of rounds, or until the Nash gap is sufficiently small.
+    4. Project the continuous allocation to integers while preserving feasibility.
+    5. Return the integer allocation, sigma, requests, and continuous p for analysis.
+    6. If no feasible integer allocation exists, return zero allocation as a safety outcome.
 
     Returns:
         (p_int, sigma, requests, p_float, final_gap, gap_history,
@@ -606,7 +616,24 @@ def hour_records(
 
 
 def simulate_rule(rule: str) -> List[dict]:
-    """Run one policy; no-allocation ends at its first infeasible hour."""
+    """Run one policy; no-allocation ends at its first infeasible hour.
+    The simulation happens in these steps:
+    1. Initialize station and truck inventories from config.
+    2. For each hour in the horizon:
+        a. Compute scheduled demand and reference inventory.
+        b. Cap demand to feasible trips based on current inventory.
+        c. Depending on the rule:
+            - no_allocation: compute next inventory without rebalancing.
+            - proportional: compute allocation using proportional_allocate().
+            - replicator: compute allocation using replicator_allocate(). If it is infeasible, fallback to proportional allocation.
+            - centralized: compute allocation using centralized_allocate().
+        d. Update inventories and record the results.
+    3. Return a list of dictionaries containing the simulation results for each station and hour.
+    4. If the rule is "no_allocation" and an infeasible inventory is reached, the simulation stops and returns the results up to that hour.
+    5. If any inventory or truck inventory goes out of bounds, raise a ValueError.
+    6. Append the results of each hour to the rows list, which is returned at the end of the simulation.
+    7. The returned list of dictionaries can be used for further analysis or visualization of the simulation results.
+    """
     if rule not in ("no_allocation", "proportional", "replicator", "centralized"):
         raise ValueError(f"Unknown rule: {rule}")
 
