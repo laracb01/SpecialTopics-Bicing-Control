@@ -93,7 +93,7 @@ PER_STATION_VISIT_LIMIT = (
 # Request / replicator parameters
 REQUEST_TIME_CONSTANT = 1.5          # tau
 REPLICATOR_STEP_SIZE = 0.05          # h
-REPLICATOR_ROUNDS = 70               # L
+REPLICATOR_ROUNDS = 100               # L
 REPLICATOR_TOLERANCE = 1e-4
 ALLOCATION_WEIGHT = (
     [2.5, 2.5, 2.5, 2.5, 2.0, 2.0, 2.0, 2.0]
