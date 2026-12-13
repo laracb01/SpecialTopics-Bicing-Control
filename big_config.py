@@ -133,6 +133,11 @@ PLOT_FILENAME = "big_fixed_station_inventory.png"
 COST_PLOT_FILENAME = "big_fixed_cost_comparison.png"
 CONTROLLER_COST_PLOT_FILENAME = "big_fixed_cost_replicator_vs_centralized.png"
 
+# Optional power-outage stress test (station indexes are zero-based).
+STRESS_OUTAGE_HOUR = 7
+STRESS_UNAVAILABLE_STATIONS = [0, 1, 2, 8, 12, 13]
+STRESS_OUTPUT_DIR = "results/big_simulation_stress"
+
 assert len(STATION_CAPACITY) == N_STATIONS
 assert len(INITIAL_INVENTORY) == N_STATIONS
 assert sum(INITIAL_INVENTORY) == 216

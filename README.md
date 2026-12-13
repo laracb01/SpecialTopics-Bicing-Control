@@ -19,6 +19,19 @@ python simulation.py
 The script creates `results/hourly_station_results.csv` and
 `results/inventory_by_station_group.png`.
 
+The 20-station simulation can be run separately:
+
+```bash
+python big_simulation.py
+python big_simulation.py --stress-test
+```
+
+The stress-test command runs only the 07:00 power-outage scenario and writes
+its results to `results/big_simulation_stress/`. Stations 1–3 (uphill), 9
+(middle), and 13–14 (downhill) are unavailable from hour 7 onward. Demand from
+unavailable stations is redistributed evenly among active stations in the same
+group, preserving total demand balance.
+
 ## Where to change parameters
 
 Edit `config.py`. It contains station count and grouping, station capacities and
@@ -88,6 +101,7 @@ check physical feasibility as well.
 
 ## Scope of this first version
 
-This version intentionally does **not** implement proportional allocation,
-centralized optimization, blackout stress tests, multiple trucks, route planning,
-or stochastic demand. The code is kept modular so these can be added later.
+The four-station implementation intentionally does **not** implement multiple
+trucks, route planning, or stochastic demand. The separate 20-station
+simulation includes proportional and centralized controllers and an optional
+power-outage stress test.

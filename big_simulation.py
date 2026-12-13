@@ -6,6 +6,7 @@ Replicator payoffs and intermediate iterates are numerical optimization variable
 """
 from __future__ import annotations
 
+import argparse
 import colorsys
 import csv
 import itertools
@@ -38,6 +39,41 @@ def demand_at_hour(hour: int) -> List[int]:
     )
     assert sum(demand) == 0, f"Demand must balance at hour {hour}: {demand}"
     return demand
+
+
+def redistribute_outage_demand(
+    demand: List[int], unavailable_stations: List[int]
+) -> List[int]:
+    """Move each affected group's demand evenly across its remaining stations."""
+    groups = (
+        cfg.UPHILL_STATIONS,
+        cfg.MIDDLE_STATIONS,
+        cfg.DOWNHILL_STATIONS,
+    )
+    unavailable = set(unavailable_stations)
+    if any(i < 0 or i >= cfg.N_STATIONS for i in unavailable):
+        raise ValueError("Unavailable station indexes must be within the network.")
+
+    redistributed = demand[:]
+    for group in groups:
+        affected = unavailable.intersection(group)
+        if not affected:
+            continue
+        active = [i for i in group if i not in unavailable]
+        if not active:
+            raise ValueError("An outage cannot disable every station in a group.")
+
+        unavailable_demand = sum(demand[i] for i in affected)
+        sign = 1 if unavailable_demand >= 0 else -1
+        base, remainder = divmod(abs(unavailable_demand), len(active))
+        for i in affected:
+            redistributed[i] = 0
+        for offset, i in enumerate(active):
+            redistributed[i] += sign * (base + int(offset < remainder))
+
+    assert sum(redistributed) == sum(demand)
+    assert sum(redistributed) == 0, "Redistributed demand must remain balanced."
+    return redistributed
 
 
 def reference_at_hour(hour: int) -> List[int]:
@@ -134,6 +170,7 @@ def local_allocation_bounds(
     demand: List[int],
     sigma: List[int],
     relax_comfort: bool = False,
+    station_visit_limits: List[int] | None = None,
 ) -> Tuple[List[int], List[int]]:
     """Equations (13)-(17): derive integer admissible bounds on unsigned p_i.
 
@@ -141,6 +178,11 @@ def local_allocation_bounds(
     When relax_comfort=True, relaxes station bounds to physical dock limits [0, C_i]
     to preserve physical feasibility during extreme demand surges.
     """
+    visit_limits = (
+        cfg.PER_STATION_VISIT_LIMIT
+        if station_visit_limits is None
+        else station_visit_limits
+    )
     lows, highs = [], []
     for i in range(cfg.N_STATIONS):
         cap = int(cfg.STATION_CAPACITY[i])
@@ -150,7 +192,7 @@ def local_allocation_bounds(
         else:
             xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
             xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
-        q = int(cfg.PER_STATION_VISIT_LIMIT[i])
+        q = int(visit_limits[i])
 
         # Signed-control interval:
         # l_u = max(-q, xmin - x + D), h_u = min(q, xmax - x + D).
@@ -170,13 +212,21 @@ def local_allocation_bounds(
 
 
 def truck_feasible(
-    p: List[int], sigma: List[int], truck_inventory: int
+    p: List[int],
+    sigma: List[int],
+    truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> bool:
     """Check equations (9), (10), and (18) for integer allocations."""
+    visit_limits = (
+        cfg.PER_STATION_VISIT_LIMIT
+        if station_visit_limits is None
+        else station_visit_limits
+    )
     if sum(p) > cfg.HOURLY_HANDLING_CAPACITY:
         return False
     if any(
-        p[i] < 0 or p[i] > cfg.PER_STATION_VISIT_LIMIT[i]
+        p[i] < 0 or p[i] > visit_limits[i]
         for i in range(cfg.N_STATIONS)
     ):
         return False
@@ -193,16 +243,22 @@ def is_admissible(
     inventory: List[int],
     demand: List[int],
     require_comfort: bool = True,
+    station_visit_limits: List[int] | None = None,
 ) -> bool:
     """Equation (30): verify local bounds, handling cap, truck rack, and station bounds."""
     n = cfg.N_STATIONS
+    visit_limits = (
+        cfg.PER_STATION_VISIT_LIMIT
+        if station_visit_limits is None
+        else station_visit_limits
+    )
     if any(lows[i] > highs[i] for i in range(n)):
         return False
     if any(not (lows[i] <= p[i] <= highs[i]) for i in range(n)):
         return False
     if any(sigma[i] == 0 and p[i] != 0 for i in range(n)):
         return False
-    if not truck_feasible(p, sigma, truck_inventory):
+    if not truck_feasible(p, sigma, truck_inventory, station_visit_limits):
         return False
 
     for i in range(n):
@@ -210,7 +266,7 @@ def is_admissible(
         next_x = inventory[i] + sigma[i] * p[i] - demand[i]
         if not (0 <= next_x <= cap):
             return False
-        if require_comfort:
+        if require_comfort and visit_limits[i] > 0:
             xmin = round_int(cfg.COMFORT_MIN_FRACTION * cap)
             xmax = round_int(cfg.COMFORT_MAX_FRACTION * cap)
             if not (xmin <= next_x <= xmax):
@@ -224,6 +280,7 @@ def integerize_allocation(
     highs: List[int],
     sigma: List[int],
     truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> List[int] | None:
     """Round projected continuous p to integers without breaking hard constraints.
 
@@ -235,7 +292,7 @@ def integerize_allocation(
     if any(lows[i] > highs[i] for i in range(cfg.N_STATIONS)):
         return None
     p = lows[:]
-    if not truck_feasible(p, sigma, truck_inventory):
+    if not truck_feasible(p, sigma, truck_inventory, station_visit_limits):
         return None
 
     candidates = []
@@ -252,7 +309,7 @@ def integerize_allocation(
                 continue
             trial = p[:]
             trial[i] += 1
-            if truck_feasible(trial, sigma, truck_inventory):
+            if truck_feasible(trial, sigma, truck_inventory, station_visit_limits):
                 p = trial
                 changed = True
     return p
@@ -306,6 +363,7 @@ def compute_feasible_bounds(
     demand: List[int],
     reference: List[int],
     truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> Tuple[List[int], List[int], List[int], List[int], bool]:
     """Compute bounds, relaxing comfort bands to [0, C_i] if strict comfort is infeasible."""
     n = cfg.N_STATIONS
@@ -314,17 +372,35 @@ def compute_feasible_bounds(
     sigma = [1 if e > 0 else (-1 if e < 0 else 0) for e in error]
     tau = cfg.REQUEST_TIME_CONSTANT
     requests = [round_int(abs(e) / tau) for e in error]
+    visit_limits = (
+        cfg.PER_STATION_VISIT_LIMIT
+        if station_visit_limits is None
+        else station_visit_limits
+    )
+    for i, limit in enumerate(visit_limits):
+        if limit == 0:
+            sigma[i] = 0
+            requests[i] = 0
 
-    lows, highs = local_allocation_bounds(inventory, demand, sigma, relax_comfort=False)
+    lows, highs = local_allocation_bounds(
+        inventory, demand, sigma, relax_comfort=False,
+        station_visit_limits=visit_limits,
+    )
     if (
         sum(lows) <= cfg.HOURLY_HANDLING_CAPACITY
         and all(lows[i] <= highs[i] for i in range(n))
-        and integerize_allocation([float(v) for v in lows], lows, highs, sigma, truck_inventory) is not None
+        and integerize_allocation(
+            [float(v) for v in lows], lows, highs, sigma, truck_inventory,
+            station_visit_limits=visit_limits,
+        ) is not None
     ):
         return sigma, requests, lows, highs, False
 
     # Relax comfort bands to physical limits [0, C_i]
-    lows_rel, highs_rel = local_allocation_bounds(inventory, demand, sigma, relax_comfort=True)
+    lows_rel, highs_rel = local_allocation_bounds(
+        inventory, demand, sigma, relax_comfort=True,
+        station_visit_limits=visit_limits,
+    )
     return sigma, requests, lows_rel, highs_rel, True
 
 
@@ -333,6 +409,7 @@ def proportional_allocate(
     demand: List[int],
     reference: List[int],
     truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> Tuple[List[int], List[int], List[int], List[float], bool]:
     """Baseline 2 & safety fallback (Section 4.2): proportional capacity distribution.
 
@@ -343,7 +420,7 @@ def proportional_allocate(
     """
     n = cfg.N_STATIONS
     sigma, requests, lows, highs, relaxed = compute_feasible_bounds(
-        inventory, demand, reference, truck_inventory
+        inventory, demand, reference, truck_inventory, station_visit_limits
     )
 
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
@@ -378,7 +455,9 @@ def proportional_allocate(
             if sigma[i] == -1:
                 p_float[i] = clip(p_float[i] * pick_scale, lows[i], highs[i])
 
-    p_int = integerize_allocation(p_float, lows, highs, sigma, truck_inventory)
+    p_int = integerize_allocation(
+        p_float, lows, highs, sigma, truck_inventory, station_visit_limits
+    )
     if p_int is None:
         return [0] * n, sigma, requests, p_float, False
 
@@ -391,6 +470,7 @@ def proportional_allocate(
         inventory,
         demand,
         require_comfort=not relaxed,
+        station_visit_limits=station_visit_limits,
     )
     return p_int, sigma, requests, p_float, ok
 
@@ -400,6 +480,7 @@ def replicator_allocate(
     demand: List[int],
     reference: List[int],
     truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> Tuple[List[int], List[int], List[int], List[float], float, List[float], int, int, float, bool]:
     """Compute one-hour allocation using equations (19)-(30) with admissibility check.
     
@@ -418,7 +499,7 @@ def replicator_allocate(
     t_start = time.perf_counter()
     n = cfg.N_STATIONS
     sigma, requests, lows, highs, relaxed = compute_feasible_bounds(
-        inventory, demand, reference, truck_inventory
+        inventory, demand, reference, truck_inventory, station_visit_limits
     )
 
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
@@ -500,7 +581,9 @@ def replicator_allocate(
     f_bar = sum(p[i] * benefits[i] for i in range(n)) / P
     final_gap = _compute_nash_gap(p, slack, benefits, f_bar)
 
-    p_int = integerize_allocation(p, lows, highs, sigma, truck_inventory)
+    p_int = integerize_allocation(
+        p, lows, highs, sigma, truck_inventory, station_visit_limits
+    )
     if p_int is None:
         admissible_ok = False
         p_int = [0] * n
@@ -514,10 +597,17 @@ def replicator_allocate(
             inventory,
             demand,
             require_comfort=not relaxed,
+            station_visit_limits=station_visit_limits,
         )
 
     # Uplink: 2 scalars/station (p_i, f_i); Downlink: 2 broadcast scalars (f_bar, b_pred) + alpha if active
-    scalars_exchanged = (2 * n + 2) * iterations_run + alpha_broadcasts
+    visit_limits = (
+        cfg.PER_STATION_VISIT_LIMIT
+        if station_visit_limits is None
+        else station_visit_limits
+    )
+    active_stations = sum(limit > 0 for limit in visit_limits)
+    scalars_exchanged = (2 * active_stations + 2) * iterations_run + alpha_broadcasts
     elapsed = time.perf_counter() - t_start
 
     return (
@@ -539,6 +629,7 @@ def centralized_allocate(
     demand: List[int],
     reference: List[int],
     truck_inventory: int,
+    station_visit_limits: List[int] | None = None,
 ) -> Tuple[List[int], List[int], List[int], List[float]]:
     """Baseline 3 (Equations 32-35): global optimal allocation with full info.
 
@@ -549,7 +640,7 @@ def centralized_allocate(
     """
     n = cfg.N_STATIONS
     sigma, requests, lows, highs, _ = compute_feasible_bounds(
-        inventory, demand, reference, truck_inventory
+        inventory, demand, reference, truck_inventory, station_visit_limits
     )
 
     if sum(lows) > cfg.HOURLY_HANDLING_CAPACITY or any(
@@ -567,7 +658,9 @@ def centralized_allocate(
             *(range(lows[i], highs[i] + 1) for i in range(n))
         ):
             p_cand = list(candidate)
-            if not truck_feasible(p_cand, sigma, truck_inventory):
+            if not truck_feasible(
+                p_cand, sigma, truck_inventory, station_visit_limits
+            ):
                 continue
             cost = sum(
                 weights[i] * (p_cand[i] - requests[i]) ** 2 for i in range(n)
@@ -585,7 +678,9 @@ def centralized_allocate(
 
     def coordinate_descent() -> List[int]:
         """Find a feasible integer allocation when the optional solver is absent."""
-        initial = integerize_allocation(x0, lows, highs, sigma, truck_inventory)
+        initial = integerize_allocation(
+            x0, lows, highs, sigma, truck_inventory, station_visit_limits
+        )
         if initial is None:
             initial = integerize_allocation(
                 [float(value) for value in lows],
@@ -593,6 +688,7 @@ def centralized_allocate(
                 highs,
                 sigma,
                 truck_inventory,
+                station_visit_limits,
             )
         if initial is None:
             return [0] * n
@@ -615,7 +711,9 @@ def centralized_allocate(
                     candidate[i] += change
                     if not lows[i] <= candidate[i] <= highs[i]:
                         continue
-                    if not truck_feasible(candidate, sigma, truck_inventory):
+                    if not truck_feasible(
+                        candidate, sigma, truck_inventory, station_visit_limits
+                    ):
                         continue
                     candidate_cost = objective(candidate)
                     if candidate_cost < best_cost - 1e-12:
@@ -658,7 +756,9 @@ def centralized_allocate(
     )
     p_cont = [float(v) for v in res.x] if res.success else x0
     p_int = (
-        integerize_allocation(p_cont, lows, highs, sigma, truck_inventory)
+        integerize_allocation(
+            p_cont, lows, highs, sigma, truck_inventory, station_visit_limits
+        )
         if res.success
         else None
     )
@@ -690,6 +790,8 @@ def hour_records(
     negotiation_seconds: float = 0.0,
     admissible: bool = True,
     fallback_used: bool = False,
+    original_scheduled_demand: List[int] | None = None,
+    station_available: List[bool] | None = None,
 ) -> List[dict]:
     station_costs = [
         cfg.ALLOCATION_WEIGHT[i] * (p[i] - requests[i]) ** 2
@@ -710,6 +812,11 @@ def hour_records(
             ),
             "reference": reference[i],
             "scheduled_demand": scheduled_demand[i],
+            "original_scheduled_demand": (
+                original_scheduled_demand[i]
+                if original_scheduled_demand is not None
+                else scheduled_demand[i]
+            ),
             "demand": served_demand[i],
             "unmet_demand": unmet_demand[i],
             "inventory_start": inventory[i],
@@ -730,12 +837,19 @@ def hour_records(
             "negotiation_seconds": negotiation_seconds,
             "admissible": admissible,
             "fallback_used": fallback_used,
+            "station_available": (
+                station_available[i] if station_available is not None else True
+            ),
         }
         for i in range(cfg.N_STATIONS)
     ]
 
 
-def simulate_rule(rule: str) -> List[dict]:
+def simulate_rule(
+    rule: str,
+    outage_start_hour: int | None = None,
+    unavailable_stations: List[int] | None = None,
+) -> List[dict]:
     """Run one policy; no-allocation ends at its first infeasible hour.
     The simulation happens in these steps:
     1. Initialize station and truck inventories from config.
@@ -756,6 +870,13 @@ def simulate_rule(rule: str) -> List[dict]:
     """
     if rule not in ("no_allocation", "proportional", "replicator", "centralized"):
         raise ValueError(f"Unknown rule: {rule}")
+    if outage_start_hour is not None and not 0 <= outage_start_hour < cfg.HORIZON_HOURS:
+        raise ValueError("Outage start hour must be within the simulation horizon.")
+    if outage_start_hour is not None and unavailable_stations is None:
+        raise ValueError("Unavailable stations are required when an outage is configured.")
+    unavailable = set(unavailable_stations or [])
+    if any(i < 0 or i >= cfg.N_STATIONS for i in unavailable):
+        raise ValueError("Unavailable station indexes must be within the network.")
 
     inventory = [int(v) for v in cfg.INITIAL_INVENTORY]
     truck_inventory = int(cfg.INITIAL_TRUCK_INVENTORY)
@@ -770,7 +891,20 @@ def simulate_rule(rule: str) -> List[dict]:
     rows = []
 
     for hour in range(cfg.HORIZON_HOURS):
-        scheduled_demand = demand_at_hour(hour)
+        original_scheduled_demand = demand_at_hour(hour)
+        outage_active = outage_start_hour is not None and hour >= outage_start_hour
+        scheduled_demand = (
+            redistribute_outage_demand(
+                original_scheduled_demand, sorted(unavailable)
+            )
+            if outage_active
+            else original_scheduled_demand[:]
+        )
+        station_visit_limits = list(cfg.PER_STATION_VISIT_LIMIT)
+        if outage_active:
+            for i in unavailable:
+                station_visit_limits[i] = 0
+        station_available = [limit > 0 for limit in station_visit_limits]
         reference = reference_at_hour((hour + 1) % cfg.HORIZON_HOURS)
         demand, unmet_demand = cap_demand_to_feasible_trips(
             inventory, scheduled_demand
@@ -797,9 +931,13 @@ def simulate_rule(rule: str) -> List[dict]:
                     inventory[i] - demand[i] for i in range(cfg.N_STATIONS)
                 ]
                 no_allocation_requests = [
-                    round_int(
-                        abs(reference[i] - (inventory[i] - scheduled_demand[i]))
-                        / cfg.REQUEST_TIME_CONSTANT
+                    (
+                        round_int(
+                            abs(reference[i] - (inventory[i] - scheduled_demand[i]))
+                            / cfg.REQUEST_TIME_CONSTANT
+                        )
+                        if station_available[i]
+                        else 0
                     )
                     for i in range(cfg.N_STATIONS)
                 ]
@@ -820,6 +958,8 @@ def simulate_rule(rule: str) -> List[dict]:
                         truck_inventory,
                         failure_inventory=failure_inventory,
                         admissible=False,
+                        original_scheduled_demand=original_scheduled_demand,
+                        station_available=station_available,
                     )
                 )
                 break
@@ -844,13 +984,17 @@ def simulate_rule(rule: str) -> List[dict]:
                 scalars_exchanged,
                 negotiation_seconds,
                 admissible_ok,
-            ) = replicator_allocate(inventory, demand, reference, truck_inventory)
+            ) = replicator_allocate(
+                inventory, demand, reference, truck_inventory,
+                station_visit_limits,
+            )
 
             # Section 3.6: if replicator fails is_admissible, invoke proportional fallback
             if not admissible_ok:
                 fallback_used = True
                 p_fb, sigma_fb, requests_fb, _, fb_ok = proportional_allocate(
-                    inventory, demand, reference, truck_inventory
+                    inventory, demand, reference, truck_inventory,
+                    station_visit_limits,
                 )
                 if fb_ok:
                     p, sigma, requests = p_fb, sigma_fb, requests_fb
@@ -860,14 +1004,16 @@ def simulate_rule(rule: str) -> List[dict]:
 
         elif rule == "proportional":
             p, sigma, requests, _, admissible_ok = proportional_allocate(
-                inventory, demand, reference, truck_inventory
+                inventory, demand, reference, truck_inventory,
+                station_visit_limits,
             )
             if not admissible_ok:
                 p = [0] * cfg.N_STATIONS
 
         elif rule == "centralized":
             p, sigma, requests, _ = centralized_allocate(
-                inventory, demand, reference, truck_inventory
+                inventory, demand, reference, truck_inventory,
+                station_visit_limits,
             )
 
         else:
@@ -875,9 +1021,13 @@ def simulate_rule(rule: str) -> List[dict]:
             p = [0] * cfg.N_STATIONS
             sigma = [0] * cfg.N_STATIONS
             requests = [
-                round_int(
-                    abs(reference[i] - (inventory[i] - scheduled_demand[i]))
-                    / cfg.REQUEST_TIME_CONSTANT
+                (
+                    round_int(
+                        abs(reference[i] - (inventory[i] - scheduled_demand[i]))
+                        / cfg.REQUEST_TIME_CONSTANT
+                    )
+                    if station_available[i]
+                    else 0
                 )
                 for i in range(cfg.N_STATIONS)
             ]
@@ -933,6 +1083,8 @@ def simulate_rule(rule: str) -> List[dict]:
                 negotiation_seconds=negotiation_seconds,
                 admissible=admissible_ok,
                 fallback_used=fallback_used,
+                original_scheduled_demand=original_scheduled_demand,
+                station_available=station_available,
             )
         )
 
@@ -1756,7 +1908,57 @@ def plot_sweep_costs(
     return out_path
 
 
+def run_power_outage_stress_test() -> None:
+    """Run the 07:00 six-station outage separately from the nominal simulation."""
+    unavailable = cfg.STRESS_UNAVAILABLE_STATIONS
+    outage_groups = (
+        sum(i in cfg.UPHILL_STATIONS for i in unavailable),
+        sum(i in cfg.MIDDLE_STATIONS for i in unavailable),
+        sum(i in cfg.DOWNHILL_STATIONS for i in unavailable),
+    )
+    if outage_groups != (3, 1, 2):
+        raise ValueError(
+            "The power-outage stress test requires 3 uphill, 1 middle, "
+            "and 2 downhill unavailable stations."
+        )
+
+    output_dir = Path(cfg.STRESS_OUTPUT_DIR)
+    all_rows = [
+        row
+        for rule in ("no_allocation", "proportional", "replicator", "centralized")
+        for row in simulate_rule(
+            rule,
+            outage_start_hour=cfg.STRESS_OUTAGE_HOUR,
+            unavailable_stations=unavailable,
+        )
+    ]
+    write_csv(all_rows, output_dir)
+    plot_inventories(all_rows, output_dir)
+    plot_costs(all_rows, output_dir)
+    plot_controller_costs(all_rows, output_dir)
+
+    metrics = compute_performance_metrics(all_rows)
+    metrics_csv_path = write_metrics_csv(metrics, output_dir)
+    metrics_img_path = plot_metrics_table(metrics, output_dir)
+    print(f"Power-outage stress test: outage begins at {cfg.STRESS_OUTAGE_HOUR:02d}:00.")
+    print(f"Unavailable stations: {[i + 1 for i in sorted(unavailable)]}")
+    print(f"Saved stress-test results to: {output_dir}")
+    print(f"Saved: {metrics_csv_path}")
+    print(f"Saved: {metrics_img_path}")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the 20-station Bicing simulation.")
+    parser.add_argument(
+        "--stress-test",
+        action="store_true",
+        help="run the separate 07:00 six-station power-outage stress test",
+    )
+    args = parser.parse_args()
+    if args.stress_test:
+        run_power_outage_stress_test()
+        return
+
     output_dir = Path(cfg.OUTPUT_DIR)
     all_rows = (
         simulate_rule("no_allocation")
